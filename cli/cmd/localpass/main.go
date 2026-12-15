@@ -270,7 +270,7 @@ func runSet(args []string) {
 	}
 
 	// Load vault
-	vault, err := loadStoreWithPassword(storePath, primaryPassword)
+	vault, vaultKey, err := store.LoadStoreWithKey(storePath, primaryPassword)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		osExit(1)
@@ -406,7 +406,7 @@ func runSet(args []string) {
 
 	vault.AddEntry(key, entry)
 
-	if err := store.SaveStore(storePath, vault, primaryPassword); err != nil {
+	if err := store.SaveStoreWithKey(storePath, vault, vaultKey); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		osExit(1)
 	}
@@ -582,7 +582,7 @@ func runRm(args []string) {
 		osExit(1)
 	}
 
-	vault, err := loadStoreWithPassword(storePath, primaryPassword)
+	vault, vaultKey, err := store.LoadStoreWithKey(storePath, primaryPassword)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		osExit(1)
@@ -607,7 +607,7 @@ func runRm(args []string) {
 
 	vault.DeleteEntry(key)
 
-	if err := store.SaveStore(storePath, vault, primaryPassword); err != nil {
+	if err := store.SaveStoreWithKey(storePath, vault, vaultKey); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		osExit(1)
 	}
