@@ -8,6 +8,9 @@
     "clipboardWrite",
     "privacy"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; upgrade-insecure-requests;"
+  },
   "host_permissions": [
     "<all_urls>"
   ],

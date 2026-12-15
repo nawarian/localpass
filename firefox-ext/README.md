@@ -132,6 +132,23 @@ warnings (`ANDROID_INCOMPATIBLE_API` for `permissions.request`, and
 `UNSAFE_VAR_ASSIGNMENT` for Parcel's bundler shim and a static SVG path
 assignment in the icon helper) are expected and are not blockers.
 
+## WebAssembly (Argon2id key derivation)
+
+The primary password is turned into the vault key with Argon2id (t=3,
+m=64 MiB, p=4), the same parameters as the Go CLI. The extension uses the
+[hash-wasm](https://www.npmjs.com/package/hash-wasm) package (MIT) for this.
+Its `dist/argon2.umd.min.js` entry carries the Argon2 and BLAKE2b WebAssembly
+modules inlined as base64 strings, built from the C sources in that package's
+repository; Parcel bundles them into the popup/options and background scripts.
+Nothing is downloaded at runtime.
+
+Compiling WebAssembly in extension pages needs `'wasm-unsafe-eval'`, so
+`manifest.json` sets `content_security_policy.extension_pages` to Firefox's
+Manifest V3 default (`script-src 'self'; upgrade-insecure-requests;`) plus
+`'wasm-unsafe-eval'`. This allows `WebAssembly.compile`/`instantiate` only.
+It does not allow `eval()`, `new Function` or any script that is not part
+of the package. Content scripts do not use it.
+
 ## Cleaning
 
 ```sh
