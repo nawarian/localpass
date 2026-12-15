@@ -9,7 +9,6 @@ import { render } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { Entry, Vault } from "@localpass/core";
 import { generateTotp, normalizeOtpInput, type OtpCode } from "@localpass/core/dist/otp.js";
-import { loadStore } from "@localpass/core/dist/store.js";
 import { deleteEntry, getEntry, listKeys } from "@localpass/core/dist/vault.js";
 import type { SaveCredentialResult } from "../shared/vault-store";
 import {
@@ -37,11 +36,11 @@ import {
   pushToS3,
   renameConfirmMessage,
   savePopupUI,
-  saveCachedVault,
   saveKind,
   send,
   STANDARD_KEYS,
   touchVault,
+  unlockVault,
   withVaultLock,
   type EditDraft,
   type UIState,
@@ -267,7 +266,7 @@ function Locked({
 }: {
   initialPassword: string;
   onPasswordChange: (pw: string) => void;
-  onUnlock: (vault: Vault, password: string) => void;
+  onUnlock: (vault: Vault) => void;
 }) {
   const [password, setPassword] = useState(initialPassword);
   const [error, setError] = useState("");
@@ -300,11 +299,10 @@ function Locked({
         setUnlocking(false);
         return;
       }
-      const pw = password.trim();
-      const vault = await loadStore(base64ToBytes(b64), pw);
-      await saveCachedVault(vault, pw);
+      // Derives the key once; the session keeps the key, not the password.
+      const vault = await unlockVault(base64ToBytes(b64), password.trim());
       await maybeRequestSitesPermission();
-      onUnlock(vault, pw);
+      onUnlock(vault);
     } catch (err) {
       const msg = (err as Error).message;
       if (/wrong primary password|WRONG_PASSWORD/i.test(msg)) {
@@ -940,7 +938,6 @@ function Unlocked({
 function App() {
   const [uiState, setUiState] = useState<UIState>("locked");
   const [vault, setVault] = useState<Vault | null>(null);
-  const [primaryPassword, setPrimaryPassword] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
@@ -989,7 +986,6 @@ function App() {
       const cached = await loadCachedVault();
       if (cached) {
         setVault(cached.vault);
-        setPrimaryPassword(cached.primaryPassword);
         setUiState("unlocked");
         // Opening the popup is itself an interaction — extend the idle timer.
         touchVault();
@@ -1039,9 +1035,8 @@ function App() {
     };
   }, [hydrated, uiState, searchQuery, selectedKey, editDraft, lockedPassword]);
 
-  const onUnlock = useCallback((v: Vault, password: string) => {
+  const onUnlock = useCallback((v: Vault) => {
     setVault(v);
-    setPrimaryPassword(password);
     setSelectedKey(null);
     setEditDraft(null);
     setSearchQuery("");
@@ -1055,7 +1050,6 @@ function App() {
 
   const onLock = useCallback(async () => {
     setVault(null);
-    setPrimaryPassword(null);
     setSelectedKey(null);
     setSearchQuery("");
     setEditDraft(null);
@@ -1128,7 +1122,7 @@ function App() {
 
   const saveDraft = useCallback(async () => {
     if (isSyncingRef.current) return;
-    if (!editDraft || !vault || !primaryPassword) return;
+    if (!editDraft || !vault) return;
     const trimmedKey = editDraft.key.trim();
     if (!trimmedKey) {
       flashToast("Name is required", true);
@@ -1157,7 +1151,7 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt(primaryPassword);
+        const refreshed = await pullAndDecrypt();
         if (!refreshed.ok) {
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
@@ -1174,7 +1168,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, primaryPassword);
+        const persistRes = await persistVault(v, refreshed.key);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;
@@ -1195,11 +1189,11 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [editDraft, vault, primaryPassword, showSync]);
+  }, [editDraft, vault, showSync]);
 
   const deleteSelected = useCallback(async () => {
     if (isSyncingRef.current) return;
-    if (!vault || !selectedKey || !primaryPassword) return;
+    if (!vault || !selectedKey) return;
     const key = selectedKey;
     if (!confirm(`Delete "${key}"? This cannot be undone.`)) return;
 
@@ -1210,7 +1204,7 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt(primaryPassword);
+        const refreshed = await pullAndDecrypt();
         if (!refreshed.ok) {
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
@@ -1229,7 +1223,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, primaryPassword);
+        const persistRes = await persistVault(v, refreshed.key);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;
@@ -1250,7 +1244,7 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [vault, selectedKey, primaryPassword, showSync]);
+  }, [vault, selectedKey, showSync]);
 
   const startEdit = useCallback(() => {
     if (!vault || !selectedKey) return;

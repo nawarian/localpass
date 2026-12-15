@@ -10,7 +10,8 @@
 
 import type { Config, Vault } from "@localpass/core";
 import { s3Download, s3Upload } from "@localpass/core/dist/s3.js";
-import { loadStore, saveStore } from "@localpass/core/dist/store.js";
+import { loadStoreWithKey, saveStoreWithKey, unlockStore } from "@localpass/core/dist/store.js";
+import { SaltMismatchError, type VaultKey } from "@localpass/core/dist/vault-key.js";
 
 export const CONFIG_KEY = "localpass:config";
 export const VAULT_KEY = "localpass:vault";
@@ -23,10 +24,33 @@ export interface Settings {
   autoLockMinutes: number;
 }
 
+/**
+ * The unlocked session, kept in browser.storage.session (memory only, wiped
+ * on browser restart, never written to disk).
+ *
+ * It holds the Argon2id-derived vault key and its salt, never the primary
+ * password: the key opens only this vault's current salt epoch, so it can't
+ * be replayed against another vault or reveal a password reused elsewhere,
+ * and saves reuse it instead of running the KDF again. The key is stored as
+ * raw bytes (base64) rather than a non-extractable CryptoKey: storage.session
+ * values must survive the extension's serialization between the popup and
+ * the background, and a CryptoKey isn't guaranteed to; and anyone who can
+ * read this entry already gets the decrypted vault beside it, so
+ * non-extractability would add no protection.
+ */
 export interface CachedVault {
   vault: Vault;
-  primaryPassword: string;
+  /** base64 of the 32-byte AES-256 key derived from the primary password. */
+  key: string;
+  /** base64 of the 16-byte salt the key was derived with (the vault blob's). */
+  salt: string;
   expiresAt: number;
+}
+
+/** A valid, unexpired session. */
+export interface Session {
+  vault: Vault;
+  key: VaultKey;
 }
 
 export type Result = { ok: true } | { ok: false; error: string };
@@ -61,11 +85,48 @@ export async function setVaultBytesB64(b64: string, keepSession = false): Promis
   }
 }
 
-export async function saveCachedVault(v: Vault, password: string): Promise<void> {
+export async function saveCachedVault(v: Vault, key: VaultKey): Promise<void> {
   const settings = await getSettings();
   const expiresAt = Date.now() + settings.autoLockMinutes * 60_000;
-  const payload: CachedVault = { vault: v, primaryPassword: password, expiresAt };
+  const payload: CachedVault = {
+    vault: v,
+    key: bytesToBase64(key.key),
+    salt: bytesToBase64(key.salt),
+    expiresAt,
+  };
   await browser.storage.session.set({ [SESSION_VAULT_KEY]: payload });
+}
+
+/**
+ * The unlocked session, or null when locked. Drops (locks) an expired session
+ * and one in an older shape: one that held the plaintext primary password, or
+ * has no key, so a password cached by an older version never lingers.
+ * `onDrop` runs after such a drop, for callers that keep more state to wipe
+ * (the popup's UI snapshot).
+ */
+export async function readSession(onDrop?: () => Promise<void>): Promise<Session | null> {
+  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
+  const cached = result[SESSION_VAULT_KEY] as (CachedVault & { primaryPassword?: unknown }) | undefined;
+  if (!cached) return null;
+  const legacy = "primaryPassword" in cached || typeof cached.key !== "string" || typeof cached.salt !== "string";
+  if (legacy || Date.now() >= cached.expiresAt) {
+    await browser.storage.session.remove(SESSION_VAULT_KEY);
+    await clearPendingCredentials();
+    await onDrop?.();
+    return null;
+  }
+  return { vault: cached.vault, key: { key: base64ToBytes(cached.key), salt: base64ToBytes(cached.salt) } };
+}
+
+/**
+ * Unlock: derive the key from the password and the vault's salt (the one KDF
+ * run of a session), decrypt, and start the session. Throws on a wrong
+ * password (DecryptError, code WRONG_PASSWORD).
+ */
+export async function unlockVault(bytes: Uint8Array, primaryPassword: string): Promise<Vault> {
+  const { vault, key } = await unlockStore(bytes, primaryPassword);
+  await saveCachedVault(vault, key);
+  return vault;
 }
 
 export function bytesToBase64(data: Uint8Array): string {
@@ -95,11 +156,12 @@ export async function withVaultLock<T>(fn: () => Promise<T>): Promise<T> {
 
 // ---------- persist / push / pull ----------
 
-export async function persistVault(vault: Vault, primaryPassword: string): Promise<Result> {
+/** Encrypt under the session key (same salt, fresh nonce, no KDF) and store locally. */
+export async function persistVault(vault: Vault, key: VaultKey): Promise<Result> {
   try {
-    const bytes = await saveStore(vault, primaryPassword);
+    const bytes = await saveStoreWithKey(vault, key);
     await setVaultBytesB64(bytesToBase64(bytes), true);
-    await saveCachedVault(vault, primaryPassword);
+    await saveCachedVault(vault, key);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -154,24 +216,42 @@ export async function pullFromS3(): Promise<Result> {
   }
 }
 
-export async function pullAndDecrypt(
-  primaryPassword: string | null,
-): Promise<{ ok: true; vault: Vault } | { ok: false; error: string }> {
-  if (!primaryPassword) return { ok: false, error: "Vault is locked." };
+/**
+ * Pull the latest vault from S3 and decrypt it with the session key (no KDF),
+ * as the first step of a save. Returns the key to persist with.
+ *
+ * The pull drops the session as before. If the remote blob has another salt
+ * (a password change, or a save by an older LocalPass, which re-salts every
+ * time) the key can't open it: the vault stays locked and the user unlocks
+ * again with the password, which derives the key for the new salt.
+ */
+export async function pullAndDecrypt(): Promise<
+  { ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string }
+> {
+  const session = await readSession();
+  if (!session) return { ok: false, error: "Vault is locked." };
+  const { key } = session;
   const pullRes = await pullFromS3();
   if (!pullRes.ok) return { ok: false, error: pullRes.error };
   const b64 = await getVaultBytesB64();
   if (!b64) return { ok: false, error: "No vault data after refresh." };
   try {
-    const fresh = await loadStore(base64ToBytes(b64), primaryPassword);
-    await saveCachedVault(fresh, primaryPassword);
-    return { ok: true, vault: fresh };
+    const fresh = await loadStoreWithKey(base64ToBytes(b64), key);
+    await saveCachedVault(fresh, key);
+    return { ok: true, vault: fresh, key };
   } catch (err) {
+    if (err instanceof SaltMismatchError) {
+      return {
+        ok: false,
+        error:
+          "The vault on S3 was re-encrypted elsewhere (new password, or an older LocalPass). Unlock again with your primary password.",
+      };
+    }
     const msg = (err as Error).message;
     if (/wrong primary password|WRONG_PASSWORD/i.test(msg)) {
       return {
         ok: false,
-        error: "Cached password no longer matches the vault on S3. Lock and unlock again.",
+        error: "The vault on S3 no longer opens with this session's key. Lock and unlock again.",
       };
     }
     return { ok: false, error: msg };

@@ -10,7 +10,7 @@
 
 import type { Config, Entry, Vault } from "@localpass/core";
 import { addEntry, deleteEntry, withPreservedFields } from "@localpass/core/dist/vault.js";
-import { SESSION_VAULT_KEY, clearPendingCredentials, type CachedVault } from "../shared/vault-store";
+import { SESSION_VAULT_KEY, clearPendingCredentials, readSession, type Session } from "../shared/vault-store";
 
 export {
   base64ToBytes,
@@ -21,6 +21,7 @@ export {
   pullFromS3,
   pushToS3,
   saveCachedVault,
+  unlockVault,
   withVaultLock,
   type Settings,
 } from "../shared/vault-store";
@@ -32,26 +33,10 @@ const SITES_PROMPTED_KEY = "localpass:sites_prompted";
 
 // ---------- settings & session cache ----------
 
-export async function loadCachedVault(): Promise<{ vault: Vault; primaryPassword: string } | null> {
-  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
-  const cached = result[SESSION_VAULT_KEY] as CachedVault | undefined;
-  if (!cached) return null;
-  if (Date.now() >= cached.expiresAt) {
-    // Auto-lock expired: drop the cached vault and any transient UI snapshot
-    // (which may hold a half-typed draft/password) together.
-    await browser.storage.session.remove(SESSION_VAULT_KEY);
-    await clearPopupUI();
-    await clearPendingCredentials();
-    return null;
-  }
-  // Older cache shape had no primaryPassword (or used the legacy field name). Treat as locked.
-  if (typeof cached.primaryPassword !== "string" || !cached.primaryPassword) {
-    await browser.storage.session.remove(SESSION_VAULT_KEY);
-    await clearPopupUI();
-    await clearPendingCredentials();
-    return null;
-  }
-  return { vault: cached.vault, primaryPassword: cached.primaryPassword };
+export async function loadCachedVault(): Promise<Session | null> {
+  // When auto-lock expired (or the session has an older shape), drop the
+  // transient UI snapshot too: it may hold a half-typed draft/password.
+  return readSession(clearPopupUI);
 }
 
 export async function clearCachedVault(): Promise<void> {
@@ -68,7 +53,7 @@ export async function clearCachedVault(): Promise<void> {
 // Firefox tears the popup down whenever it loses focus (alt+tab, clicking
 // another window), discarding all component state. We snapshot the transient,
 // data-only UI state into in-memory session storage (same place the decrypted
-// vault + primary password already live) so reopening restores it as if the
+// vault + vault key already live) so reopening restores it as if the
 // popup was never dismissed. Never persisted to disk (storage.local).
 
 export interface PopupUISnapshot {

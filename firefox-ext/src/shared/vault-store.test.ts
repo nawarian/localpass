@@ -1,0 +1,213 @@
+/**
+ * Session key instead of session password: unlock derives the key once, saves
+ * reuse it (and the vault's salt) without running Argon2id, the session never
+ * holds the primary password, and every lock path wipes the key.
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// Count KDF runs (core's vault-key.js calls the exported deriveKey).
+vi.mock("@localpass/core/dist/crypto.js", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("@localpass/core/dist/crypto.js")>();
+  return { ...mod, deriveKey: vi.fn(mod.deriveKey) };
+});
+// S3 is an in-memory object.
+let remote: Uint8Array | null = null;
+const uploads: Uint8Array[] = [];
+vi.mock("@localpass/core/dist/s3.js", () => ({
+  s3Download: vi.fn(async () => {
+    if (!remote) throw new Error("NoSuchKey");
+    return remote;
+  }),
+  s3Upload: vi.fn(async (_cfg: unknown, data: Uint8Array) => {
+    remote = data;
+    uploads.push(data);
+  }),
+}));
+
+import { deriveKey, encrypt } from "@localpass/core/dist/crypto.js";
+import { loadStore, saveStore } from "@localpass/core/dist/store.js";
+import { saltOf } from "@localpass/core/dist/vault-key.js";
+import { addEntry } from "@localpass/core/dist/vault.js";
+import type { Vault } from "@localpass/core";
+import { clearCachedVault, loadCachedVault } from "../popup/lib";
+import { saveFromSubmit, setPending } from "../background/signup";
+import {
+  CONFIG_KEY,
+  SESSION_VAULT_KEY,
+  VAULT_KEY,
+  base64ToBytes,
+  bytesToBase64,
+  persistVault,
+  pullAndDecrypt,
+  pushToS3,
+  readSession,
+  unlockVault,
+} from "./vault-store";
+
+const kdf = vi.mocked(deriveKey);
+const PW = "correct horse battery staple";
+const T = 120_000; // real Argon2id
+
+// ---------- fake browser.storage ----------
+
+type Store = Record<string, unknown>;
+const local: Store = {};
+const session: Store = {};
+
+function area(data: Store) {
+  return {
+    async get(key: string) {
+      // structuredClone mimics the serialization between extension contexts.
+      return key in data ? { [key]: structuredClone(data[key]) } : {};
+    },
+    async set(items: Store) {
+      for (const [k, v] of Object.entries(items)) data[k] = structuredClone(v);
+    },
+    async remove(key: string) {
+      delete data[key];
+    },
+  };
+}
+
+vi.stubGlobal("browser", { storage: { local: area(local), session: area(session) } });
+
+const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+function sampleVault(): Vault {
+  const now = "2026-12-15T10:00:00.000Z";
+  return { version: 1, entries: { github: { metadata: { password: "s3cret" }, created_at: now, updated_at: now } } };
+}
+
+/** A vault on S3 and in storage.local, as after a pull. */
+async function seed(password = PW): Promise<Uint8Array> {
+  const bytes = await saveStore(sampleVault(), password);
+  remote = bytes;
+  local[VAULT_KEY] = bytesToBase64(bytes);
+  return bytes;
+}
+
+/** The popup's save: pull → mutate → persist → push. */
+async function popupSave(mutate: (v: Vault) => void) {
+  const refreshed = await pullAndDecrypt();
+  if (!refreshed.ok) return refreshed;
+  mutate(refreshed.vault);
+  const persisted = await persistVault(refreshed.vault, refreshed.key);
+  if (!persisted.ok) return persisted;
+  return pushToS3();
+}
+
+beforeEach(() => {
+  for (const k of Object.keys(local)) delete local[k];
+  for (const k of Object.keys(session)) delete session[k];
+  local[CONFIG_KEY] = {
+    s3_bucket: "b",
+    s3_key: "k",
+    aws_access_key_id: "id",
+    aws_secret_access_key: "secret",
+    s3_region: "us-east-1",
+  };
+  remote = null;
+  uploads.length = 0;
+  kdf.mockClear();
+});
+
+describe("unlock", () => {
+  it("keeps the derived key and salt in the session, never the password", async () => {
+    const bytes = await seed();
+    const vault = await unlockVault(bytes, PW);
+    expect(kdf).toHaveBeenCalledTimes(1);
+    expect(vault.entries.github.metadata.password).toBe("s3cret");
+
+    const cached = session[SESSION_VAULT_KEY] as Record<string, unknown>;
+    expect(Object.keys(cached).sort()).toEqual(["expiresAt", "key", "salt", "vault"]);
+    expect(base64ToBytes(cached.key as string)).toHaveLength(32);
+    expect(cached.salt).toBe(bytesToBase64(saltOf(bytes)));
+    expect(JSON.stringify(session)).not.toContain(PW);
+  }, T);
+
+  it("rejects a wrong password without starting a session", async () => {
+    const bytes = await seed();
+    await expect(unlockVault(bytes, "nope")).rejects.toMatchObject({ code: "WRONG_PASSWORD" });
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+  }, T);
+});
+
+describe("saves with a cached key", () => {
+  it("run no key derivation and keep the vault's salt", async () => {
+    const original = await seed();
+    await unlockVault(original, PW);
+    kdf.mockClear();
+
+    const now = new Date().toISOString();
+    expect(await popupSave((v) => addEntry(v, "gitlab", { metadata: { password: "x" }, created_at: now, updated_at: now }))).toEqual({ ok: true });
+    expect(await popupSave((v) => delete v.entries.github)).toEqual({ ok: true });
+    expect(kdf).not.toHaveBeenCalled();
+
+    expect(uploads).toHaveLength(2);
+    for (const u of uploads) expect(hex(saltOf(u))).toBe(hex(saltOf(original)));
+    expect(hex(uploads[0].subarray(16, 28))).not.toBe(hex(uploads[1].subarray(16, 28)));
+
+    // The uploaded file still opens with the password from scratch (as the
+    // CLI and older extensions read it).
+    const fromScratch = await loadStore(remote!, PW);
+    expect(Object.keys(fromScratch.entries)).toEqual(["gitlab"]);
+    // And the session follows the saved vault.
+    expect(Object.keys((await readSession())!.vault.entries)).toEqual(["gitlab"]);
+  }, T);
+
+  it("covers the background's sign-up save too", async () => {
+    await unlockVault(await seed(), PW);
+    kdf.mockClear();
+    await setPending("https://example.com", "alice", "generated-pw");
+    const res = await saveFromSubmit("https://example.com", "alice", "generated-pw");
+    expect(res).toEqual({ ok: true, key: "example.com", synced: true });
+    expect(kdf).not.toHaveBeenCalled();
+    expect((await loadStore(remote!, PW)).entries["example.com"].metadata.password).toBe("generated-pw");
+  }, T);
+});
+
+describe("locking wipes the key", () => {
+  it("Lock button", async () => {
+    await unlockVault(await seed(), PW);
+    await clearCachedVault();
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(await readSession()).toBeNull();
+    expect(await pullAndDecrypt()).toEqual({ ok: false, error: "Vault is locked." });
+  }, T);
+
+  it("idle auto-lock", async () => {
+    await unlockVault(await seed(), PW);
+    (session[SESSION_VAULT_KEY] as { expiresAt: number }).expiresAt = Date.now() - 1;
+    expect(await loadCachedVault()).toBeNull();
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+  }, T);
+
+  it("drops a session left by an older version that held the password", async () => {
+    session[SESSION_VAULT_KEY] = { vault: sampleVault(), primaryPassword: PW, expiresAt: Date.now() + 60_000 };
+    expect(await readSession()).toBeNull();
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+  });
+});
+
+describe("vault re-encrypted elsewhere", () => {
+  it("locks on a new salt (password change), then works again after unlocking with the new password", async () => {
+    await unlockVault(await seed(), PW);
+    // Another client changed the password: new salt.
+    remote = await encrypt(new TextEncoder().encode(JSON.stringify(sampleVault())), "new password");
+    kdf.mockClear();
+
+    const res = await popupSave(() => {});
+    expect(res.ok).toBe(false);
+    expect(!res.ok && res.error).toMatch(/re-encrypted elsewhere.*Unlock again/);
+    expect(kdf).not.toHaveBeenCalled(); // no blind re-derive: the password isn't there
+    expect(await readSession()).toBeNull();
+    expect(uploads).toHaveLength(0);
+
+    const newBytes = base64ToBytes(local[VAULT_KEY] as string);
+    await unlockVault(newBytes, "new password");
+    kdf.mockClear();
+    expect(await popupSave(() => {})).toEqual({ ok: true });
+    expect(kdf).not.toHaveBeenCalled();
+    expect(hex(saltOf(remote!))).toBe(hex(saltOf(newBytes)));
+  }, T);
+});
