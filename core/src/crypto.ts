@@ -11,7 +11,11 @@
 // hash-wasm ships its Argon2 WASM module inlined (base64) in the JS bundle,
 // so nothing is fetched at runtime. Extension pages need 'wasm-unsafe-eval'
 // in their CSP to compile it (see firefox-ext/manifest.json).
-import { argon2id } from "hash-wasm";
+// The argon2-only entry keeps hash-wasm's 21 other WASM hashes out of the
+// extension bundles (the package index can't be tree-shaken there).
+import hashwasm from "hash-wasm/dist/argon2.umd.min.js";
+
+const { argon2id } = hashwasm;
 
 const SALT_LEN = 16;
 const NONCE_LEN = 12;
