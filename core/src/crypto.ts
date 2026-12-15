@@ -2,13 +2,20 @@
  * Cryptographic primitives for LocalPass.
  *
  * Port of the Go implementation (cli/internal/store/crypto.go):
- *   - Key derivation via Argon2id
+ *   - Key derivation via Argon2id (WebAssembly, hash-wasm)
  *   - Encryption / decryption with AES-256-GCM
  *
  * Wire format: salt (16) || nonce (12) || ciphertext || auth_tag
  */
 
-import { argon2id } from "@noble/hashes/argon2";
+// hash-wasm ships its Argon2 WASM module inlined (base64) in the JS bundle,
+// so nothing is fetched at runtime. Extension pages need 'wasm-unsafe-eval'
+// in their CSP to compile it (see firefox-ext/manifest.json).
+// The argon2-only entry keeps hash-wasm's 21 other WASM hashes out of the
+// extension bundles (the package index can't be tree-shaken there).
+import hashwasm from "hash-wasm/dist/argon2.umd.min.js";
+
+const { argon2id } = hashwasm;
 
 const SALT_LEN = 16;
 const NONCE_LEN = 12;
@@ -31,13 +38,20 @@ export class DecryptError extends Error {
 
 /**
  * Derive a 32-byte key from a primary password and salt using Argon2id.
+ *
+ * Output is byte-identical to Go's argon2.IDKey with the same parameters
+ * (see crypto.test.ts). hash-wasm computes the p=4 lanes on one thread,
+ * which changes speed, not the result.
  */
-export function deriveKey(password: string, salt: Uint8Array): Uint8Array {
-  return argon2id(password, salt, {
-    t: ARGON_TIME,
-    m: ARGON_MEM,
-    p: ARGON_THREADS,
-    dkLen: KEY_LEN,
+export async function deriveKey(password: string, salt: Uint8Array): Promise<Uint8Array> {
+  return argon2id({
+    password,
+    salt,
+    iterations: ARGON_TIME,
+    memorySize: ARGON_MEM,
+    parallelism: ARGON_THREADS,
+    hashLength: KEY_LEN,
+    outputType: "binary",
   });
 }
 
@@ -55,7 +69,7 @@ export async function encrypt(
   const nonce = crypto.getRandomValues(new Uint8Array(NONCE_LEN));
 
   // Derive key
-  const key = deriveKey(primaryPassword, salt);
+  const key = await deriveKey(primaryPassword, salt);
 
   // Import key for AES-GCM (cast via Uint8Array to satisfy lib type variances)
   const cryptoKey = await crypto.subtle.importKey(
@@ -104,7 +118,7 @@ export async function decrypt(
   const ciphertext = data.subarray(SALT_LEN + NONCE_LEN);
 
   // Derive key
-  const key = deriveKey(primaryPassword, salt);
+  const key = await deriveKey(primaryPassword, salt);
 
   // Import key for AES-GCM
   let cryptoKey: CryptoKey;
