@@ -158,7 +158,7 @@ export function touchVault(): void {
 }
 
 // Wait until the browser has actually painted. Argon2id key derivation is a
-// synchronous CPU burst that freezes the main thread for ~1–2s; without this,
+// CPU burst that blocks the main thread (~0.2s with the WASM KDF); without this,
 // a state update that shows the sync banner never makes it to screen before
 // the freeze starts. Two rAFs ≈ "after the next paint completes".
 export function nextPaint(): Promise<void> {
