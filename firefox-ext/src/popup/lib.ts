@@ -10,7 +10,7 @@
 
 import type { Config, Entry, Vault } from "@localpass/core";
 import { addEntry, deleteEntry, withPreservedFields } from "@localpass/core/dist/vault.js";
-import { POPUP_UI_KEY, dropSession, pullAndDecrypt, readSession, type Session } from "../shared/vault-store";
+import { POPUP_UI_KEY, dropSession, pullAndDecrypt, readSession, type SaveCredentialResult, type Session } from "../shared/vault-store";
 
 export {
   base64ToBytes,
@@ -46,6 +46,37 @@ export async function loadCachedVault(): Promise<Session | null> {
  */
 export function refreshForSave(): ReturnType<typeof pullAndDecrypt> {
   return pullAndDecrypt();
+}
+
+/**
+ * What the popup does after the pending-credential banner's Save. The popup
+ * shows Locked when the result says so or no session is left afterwards
+ * (`sessionLive`, from loadCachedVault), so entries never stay on screen
+ * without a session.
+ */
+export function pendingSaveOutcome(
+  res: SaveCredentialResult,
+  sessionLive: boolean,
+): { locked: boolean; phase: "success" | "error"; message: string } {
+  const locked = (!res.ok && res.locked === true) || !sessionLive;
+  let phase: "success" | "error";
+  let message: string;
+  if (!res.ok) {
+    phase = "error";
+    message = res.error;
+  } else if (!res.synced) {
+    phase = "error";
+    message = `Saved as "${res.key}", but ${res.error}`;
+  } else {
+    phase = "success";
+    message = `Saved as "${res.key}"`;
+  }
+  if (locked && !res.ok) message += " The generated password is kept: unlock, then save it again.";
+  else if (locked) {
+    phase = "error";
+    message += ". The vault is locked now.";
+  }
+  return { locked, phase, message };
 }
 
 /** Edit-form input handler: typing in a draft is activity, so it extends the session. */
@@ -107,8 +138,31 @@ export async function loadPopupUI(): Promise<PopupUISnapshot | null> {
   return snap ?? null;
 }
 
-export async function savePopupUI(snapshot: PopupUISnapshot): Promise<void> {
+/** A snapshot holding state that exists only while unlocked (a draft, a selection, a search). */
+function holdsUnlockedState(s: PopupUISnapshot): boolean {
+  return s.editDraft !== null || s.selectedKey !== null || s.searchQuery !== "";
+}
+
+/**
+ * Write the UI snapshot. One holding unlocked state is written only beside a
+ * live session: with none it isn't written and this returns false, so the
+ * popup can switch to Locked. The session is checked again after the write:
+ * if it ended in between (endSession removes the snapshot, but may have run
+ * just before this write), the snapshot is removed. A locked snapshot (only
+ * the unlock password being typed) is always written.
+ */
+export async function savePopupUI(snapshot: PopupUISnapshot): Promise<boolean> {
+  if (!holdsUnlockedState(snapshot)) {
+    await browser.storage.session.set({ [POPUP_UI_KEY]: snapshot });
+    return true;
+  }
+  if (!(await readSession())) return false;
   await browser.storage.session.set({ [POPUP_UI_KEY]: snapshot });
+  if (!(await readSession())) {
+    await clearPopupUI();
+    return false;
+  }
+  return true;
 }
 
 export async function clearPopupUI(): Promise<void> {

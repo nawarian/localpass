@@ -37,6 +37,7 @@ import {
   loadCachedVault,
   loadPopupUI,
   newDraft,
+  pendingSaveOutcome,
   refreshForSave,
   savePopupUI,
   snapshotFor,
@@ -486,5 +487,109 @@ describe("a pull that fails for another reason", () => {
     // The snapshot is unchanged and lives beside its session (never alone).
     expect((await loadPopupUI())?.editDraft).toEqual(d);
     expect(session[SESSION_VAULT_KEY]).toBeDefined();
+  }, T);
+});
+
+describe("the pending-credential banner's Save when the key can't open the S3 vault", () => {
+  it("reports locked, so the popup shows Locked; the pending credential stays and saves after unlocking", async () => {
+    await unlockVault(await seed(), PW);
+    const origin = "https://example.com";
+    await setPending(origin, "alice", "generated-pw");
+    remote = await saveStore(sampleVault(), PW); // re-salted elsewhere
+
+    // What the popup's savePendingCredential does.
+    const res = await savePending(origin);
+    expect(res).toMatchObject({ ok: false, locked: true });
+    expect(!res.ok && res.error).toMatch(/re-encrypted elsewhere/);
+    const cached = await loadCachedVault();
+    expect(cached).toBeNull();
+    expect(pendingSaveOutcome(res, cached !== null)).toMatchObject({ locked: true, phase: "error" });
+    expect(await getPending(origin)).toMatchObject({ password: "generated-pw" });
+    expect(uploads).toHaveLength(0);
+
+    // The snapshot effect still fires once with the old Unlocked state: nothing is written.
+    const d = draft();
+    expect(await snapshot(d)).toBe(false);
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+    expect(JSON.stringify(session)).not.toContain("new-secret");
+
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    const again = await savePending(origin);
+    expect(again).toEqual({ ok: true, key: "example.com", synced: true });
+    expect(pendingSaveOutcome(again, (await loadCachedVault()) !== null)).toEqual({
+      locked: false,
+      phase: "success",
+      message: 'Saved as "example.com"',
+    });
+  }, T);
+
+  it("a wrong key (same salt) reports locked too", async () => {
+    const bytes = await seed();
+    await unlockVault(bytes, PW);
+    const origin = "https://example.com";
+    await setPending(origin, "alice", "generated-pw");
+    const other = await deriveKey("another password", saltOf(bytes));
+    remote = await encryptWithKey(new TextEncoder().encode(JSON.stringify(sampleVault())), { key: other, salt: saltOf(bytes) });
+
+    const res = await savePending(origin);
+    expect(res).toMatchObject({ ok: false, locked: true });
+    expect(pendingSaveOutcome(res, (await loadCachedVault()) !== null).locked).toBe(true);
+  }, T);
+
+  it("any other failure keeps the popup Unlocked", () => {
+    expect(pendingSaveOutcome({ ok: false, error: "Refresh failed: NoSuchKey" }, true)).toEqual({
+      locked: false,
+      phase: "error",
+      message: "Refresh failed: NoSuchKey",
+    });
+    // Saved, but the session is gone afterwards: still Locked.
+    expect(pendingSaveOutcome({ ok: true, key: "example.com", synced: true }, false)).toMatchObject({
+      locked: true,
+      phase: "error",
+    });
+  });
+});
+
+describe("the popup snapshot is never written without a session", () => {
+  it("a draft snapshot with no session isn't written and reports false", async () => {
+    await seed();
+    expect(await snapshot(draft())).toBe(false);
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+    // A selection or a search alone counts as unlocked state too.
+    expect(
+      await savePopupUI({ searchQuery: "", selectedKey: "github", editDraft: null, nextCustomId: 1, lockedPassword: "" }),
+    ).toBe(false);
+    expect(
+      await savePopupUI({ searchQuery: "git", selectedKey: null, editDraft: null, nextCustomId: 1, lockedPassword: "" }),
+    ).toBe(false);
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+  });
+
+  it("a locked snapshot (the typed unlock password only) is still written", async () => {
+    await seed();
+    expect(await snapshot(null, "typed")).toBe(true);
+    expect(await loadPopupUI()).toMatchObject({ editDraft: null, lockedPassword: "typed" });
+  });
+
+  it("new vault bytes from the options page end the session; the next draft snapshot isn't written", async () => {
+    await unlockVault(await seed(), PW);
+    const d = draft();
+    expect(await snapshot(d)).toBe(true);
+    await setVaultBytesB64(local[VAULT_KEY] as string); // VAULT_BYTES_SET
+    expect(await loadPopupUI()).toBeNull();
+    expect(await snapshot({ ...d, notes: "more typing" })).toBe(false);
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+  }, T);
+
+  it("a session that ends during the write leaves no snapshot behind", async () => {
+    await unlockVault(await seed(), PW);
+    const set = browser.storage.session.set;
+    // endSession runs right after the check, before the snapshot lands.
+    vi.spyOn(browser.storage.session, "set").mockImplementationOnce(async (items) => {
+      await setVaultBytesB64(local[VAULT_KEY] as string);
+      return set(items);
+    });
+    expect(await snapshot(draft())).toBe(false);
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
   }, T);
 });

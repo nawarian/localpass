@@ -366,11 +366,15 @@ export interface PendingCredential {
 
 export type PendingCredentials = Record<string, PendingCredential>;
 
-/** Outcome of saving a generated credential; `synced: false` means saved locally only. */
+/**
+ * Outcome of saving a generated credential; `synced: false` means saved
+ * locally only. `locked: true` means the save found no session or ended it
+ * (see pullAndDecrypt): the caller should show the Locked screen.
+ */
 export type SaveCredentialResult =
   | { ok: true; key: string; synced: true }
   | { ok: true; key: string; synced: false; error: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; locked?: true };
 
 export async function loadPendingCredentials(): Promise<PendingCredentials> {
   const result = await browser.storage.session.get(PENDING_CREDENTIALS_KEY);

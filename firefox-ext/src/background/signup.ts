@@ -115,7 +115,12 @@ async function commitPending(
 
     // pullAndDecrypt reads the session key (and reports a locked vault).
     const refreshed = await pullAndDecrypt();
-    if (!refreshed.ok) return { ok: false, error: `Refresh failed: ${refreshed.error}` };
+    if (!refreshed.ok) {
+      const error = `Refresh failed: ${refreshed.error}`;
+      // Carry `locked` so the popup switches to Locked instead of showing
+      // entries with no session behind them.
+      return refreshed.locked ? { ok: false, error, locked: true } : { ok: false, error };
+    }
     const v = refreshed.vault;
 
     const key = uniqueEntryKey(v, origin, username);

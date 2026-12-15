@@ -31,6 +31,7 @@ import {
   newDraft,
   nextPaint,
   draftChangeHandler,
+  pendingSaveOutcome,
   persistVault,
   pullFromS3,
   pushToS3,
@@ -993,6 +994,14 @@ function App() {
     }
   }, []);
 
+  // The session is gone: show Locked and drop the decrypted vault from state.
+  // Selection and draft stay in component state only (snapshotFor never
+  // writes them while locked), so a save can be retried after unlocking.
+  const showLockedKeepingDraft = useCallback(() => {
+    setVault(null);
+    setUiState("locked");
+  }, []);
+
   // Bootstrap: adopt a cached unlocked session if present, else figure out
   // which empty/locked state to show. Then rehydrate the transient UI snapshot
   // saved before the popup was last dismissed (search/selection/draft when
@@ -1040,12 +1049,17 @@ function App() {
     if (uiState !== "unlocked" && uiState !== "locked") return;
     if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
     uiWriteTimerRef.current = window.setTimeout(() => {
-      void savePopupUI(snapshotFor(uiState, { searchQuery, selectedKey, editDraft, lockedPassword }));
+      void savePopupUI(snapshotFor(uiState, { searchQuery, selectedKey, editDraft, lockedPassword })).then((written) => {
+        // No session behind the Unlocked screen (it ended elsewhere: a pull,
+        // new bytes from the options page, an expiry seen by the background).
+        // The snapshot wasn't written; show Locked and keep the draft in memory.
+        if (!written && uiState === "unlocked") showLockedKeepingDraft();
+      });
     }, 250);
     return () => {
       if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
     };
-  }, [hydrated, uiState, searchQuery, selectedKey, editDraft, lockedPassword]);
+  }, [hydrated, uiState, searchQuery, selectedKey, editDraft, lockedPassword, showLockedKeepingDraft]);
 
   const onUnlock = useCallback((v: Vault) => {
     setVault(v);
@@ -1102,16 +1116,18 @@ function App() {
         // the shared write lock); pick up the vault it cached afterwards.
         const res = await send<SaveCredentialResult>("PENDING_CREDENTIAL_SAVE", { origin });
         const cached = await loadCachedVault();
-        if (cached) setVault(cached.vault);
-        if (!res.ok) showSync("error", res.error);
-        else if (!res.synced) showSync("error", `Saved as "${res.key}", but ${res.error}`);
-        else showSync("success", `Saved as "${res.key}"`);
+        const outcome = pendingSaveOutcome(res, cached !== null);
+        // A salt mismatch or wrong key ended the session (the pending
+        // credential stays for a retry): show Locked, never stale entries.
+        if (outcome.locked) showLockedKeepingDraft();
+        else if (cached) setVault(cached.vault);
+        showSync(outcome.phase, outcome.message);
       } finally {
         isSyncingRef.current = false;
         await refreshPending();
       }
     },
-    [showSync, refreshPending],
+    [showSync, refreshPending, showLockedKeepingDraft],
   );
 
   const discardPendingCredential = useCallback(
@@ -1177,7 +1193,7 @@ function App() {
             // elsewhere). Show Locked but keep the draft in component state
             // (never in storage): unlocking derives the key for the current
             // salt, then the user can retry, or discard it from Locked.
-            setUiState("locked");
+            showLockedKeepingDraft();
             showSync("error", `${refreshed.error} Your changes are kept: unlock, then save again.`);
             return;
           }
@@ -1217,7 +1233,7 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [editDraft, vault, showSync]);
+  }, [editDraft, vault, showSync, showLockedKeepingDraft]);
 
   const deleteSelected = useCallback(async () => {
     if (isSyncingRef.current) return;
@@ -1238,7 +1254,7 @@ function App() {
             // The session is gone (idle lock, or the S3 vault was re-encrypted
             // elsewhere). Show Locked but keep the selection: unlocking derives
             // the key for the current salt, then the user can retry.
-            setUiState("locked");
+            showLockedKeepingDraft();
             showSync("error", `${refreshed.error} Unlock, then delete again.`);
             return;
           }
@@ -1280,7 +1296,7 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [vault, selectedKey, showSync]);
+  }, [vault, selectedKey, showSync, showLockedKeepingDraft]);
 
   const startEdit = useCallback(() => {
     if (!vault || !selectedKey) return;
