@@ -39,17 +39,23 @@ import {
   newDraft,
   refreshForSave,
   savePopupUI,
+  snapshotFor,
   type EditDraft,
 } from "../popup/lib";
+import { isUnlocked } from "../background/signup";
 import { saveFromSubmit, setPending } from "../background/signup";
 import {
   CONFIG_KEY,
+  PENDING_CREDENTIALS_KEY,
+  POPUP_UI_KEY,
+  SESSION_TOUCH_KEY,
   SESSION_VAULT_KEY,
   VAULT_KEY,
   base64ToBytes,
   bytesToBase64,
   persistVault,
   pullAndDecrypt,
+  pullFromS3,
   pushToS3,
   readSession,
   touchSession,
@@ -66,9 +72,17 @@ type Store = Record<string, unknown>;
 const local: Store = {};
 const session: Store = {};
 
+/** Runs once inside the next storage.local.get (to interleave a concurrent action). */
+let duringLocalGet: (() => Promise<void>) | null = null;
+
 function area(data: Store) {
   return {
     async get(key: string) {
+      if (data === local && duringLocalGet) {
+        const hook = duringLocalGet;
+        duringLocalGet = null;
+        await hook();
+      }
       // structuredClone mimics the serialization between extension contexts.
       return key in data ? { [key]: structuredClone(data[key]) } : {};
     },
@@ -128,6 +142,7 @@ beforeEach(() => {
   };
   remote = null;
   uploads.length = 0;
+  duringLocalGet = null;
   kdf.mockClear();
   vi.restoreAllMocks();
 });
@@ -140,7 +155,7 @@ describe("unlock", () => {
     expect(vault.entries.github.metadata.password).toBe("s3cret");
 
     const cached = session[SESSION_VAULT_KEY] as Record<string, unknown>;
-    expect(Object.keys(cached).sort()).toEqual(["expiresAt", "key", "salt", "vault"]);
+    expect(Object.keys(cached).sort()).toEqual(["expiresAt", "key", "salt", "sid", "vault"]);
     expect(base64ToBytes(cached.key as string)).toHaveLength(32);
     expect(cached.salt).toBe(bytesToBase64(saltOf(bytes)));
     expect(JSON.stringify(session)).not.toContain(PW);
@@ -208,6 +223,66 @@ describe("locking wipes the key", () => {
     expect(await readSession()).toBeNull();
     expect(session[SESSION_VAULT_KEY]).toBeUndefined();
   });
+
+  it("a touch drops a session left by an older version instead of extending it", async () => {
+    session[SESSION_VAULT_KEY] = { vault: sampleVault(), primaryPassword: PW, expiresAt: Date.now() + 60_000 };
+    await touchSession();
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(session[SESSION_TOUCH_KEY]).toBeUndefined();
+  });
+
+  it("an expiry seen by the background also wipes the popup snapshot and pending passwords", async () => {
+    await unlockVault(await seed(), PW);
+    await snapshot(draft());
+    await setPending("https://example.com", "alice", "generated-pw");
+    (session[SESSION_VAULT_KEY] as { expiresAt: number }).expiresAt = Date.now() - 1;
+    expect(await isUnlocked()).toBe(false); // background path (readCachedVault/isUnlocked)
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+    expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
+  }, T);
+
+  it("a pull wipes the session and the popup snapshot", async () => {
+    await unlockVault(await seed(), PW);
+    await snapshot(draft());
+    expect(await pullFromS3()).toEqual({ ok: true });
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+  }, T);
+});
+
+describe("touch", () => {
+  it("a Lock while the touch is in flight stays locked (no session is re-created)", async () => {
+    await unlockVault(await seed(), PW);
+    duringLocalGet = () => clearCachedVault(); // Lock while touch reads the settings
+    await touchSession();
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(await readSession()).toBeNull();
+  }, T);
+
+  it("never writes the session, so a save in flight isn't overwritten with the older vault", async () => {
+    await unlockVault(await seed(), PW);
+    const now = new Date().toISOString();
+    duringLocalGet = async () => {
+      expect(await popupSave((v) => addEntry(v, "gitlab", { metadata: {}, created_at: now, updated_at: now }))).toEqual({ ok: true });
+    };
+    await touchSession();
+    expect(Object.keys((await readSession())!.vault.entries).sort()).toEqual(["github", "gitlab"]);
+  }, T);
+
+  it("a touch for an earlier session doesn't extend the next one", async () => {
+    const t0 = Date.now();
+    clockAt(t0);
+    await unlockVault(await seed(), PW);
+    clockAt(t0 + 4 * 60_000);
+    await touchSession();
+    const stale = session[SESSION_TOUCH_KEY];
+    await clearCachedVault();
+    clockAt(t0);
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    session[SESSION_TOUCH_KEY] = stale; // as if the touch landed after the Lock
+    clockAt(t0 + 6 * 60_000);
+    expect(await readSession()).toBeNull();
+  }, T);
 });
 
 describe("vault re-encrypted elsewhere", () => {
@@ -236,8 +311,8 @@ describe("vault re-encrypted elsewhere", () => {
 // ---------- the popup's save when the session is gone ----------
 //
 // The popup (index.tsx) runs: refreshForSave(); on `locked` it shows the
-// Locked screen and keeps editDraft (snapshotted while locked); after unlock
-// the draft is still there and Save runs the same pipeline again.
+// Locked screen and keeps editDraft in component state only (never in
+// storage); after unlock the draft is still there and Save runs again.
 
 function draft(): EditDraft {
   return { ...newDraft(), key: "gitlab", password: "new-secret" };
@@ -268,6 +343,7 @@ describe("a save that finds the vault locked keeps the draft", () => {
     await unlockVault(await seed(), PW);
     const d = draft();
     await snapshot(d);
+    await setPending("https://example.com", "alice", "generated-pw");
     // An older LocalPass saved: same password, new salt.
     remote = await saveStore(sampleVault(), PW);
     const newSalt = hex(saltOf(remote));
@@ -278,10 +354,17 @@ describe("a save that finds the vault locked keeps the draft", () => {
     expect(await readSession()).toBeNull();
     expect(uploads).toHaveLength(0);
 
-    // Locked screen: the snapshot effect re-saves the kept draft while locked,
-    // so it also survives the popup closing.
-    await snapshot(d, "typed");
-    expect((await loadPopupUI())?.editDraft).toEqual(d);
+    // Same cleanup as every lock: popup snapshot and pending passwords gone.
+    expect(await loadPopupUI()).toBeNull();
+    expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
+    // Locked screen: the draft stays in component state; the snapshot effect
+    // writes only the typed unlock password, never the draft.
+    await savePopupUI(
+      snapshotFor("locked", { searchQuery: "q", selectedKey: "gitlab", editDraft: d, lockedPassword: "typed" }),
+    );
+    const locked = await loadPopupUI();
+    expect(locked).toMatchObject({ editDraft: null, selectedKey: null, lockedPassword: "typed" });
+    expect(JSON.stringify(session)).not.toContain("new-secret");
 
     // Unlock (derives the key for the new salt), then Save again.
     await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
@@ -323,7 +406,8 @@ describe("a save that finds the vault locked keeps the draft", () => {
     await lastMessage;
     expect(set).toHaveBeenCalledWith({ ...d, notes: "typing" });
     expect(runtime.sendMessage).toHaveBeenCalledWith({ type: "VAULT_TOUCH", payload: undefined });
-    expect((session[SESSION_VAULT_KEY] as { expiresAt: number }).expiresAt).toBe(t0 + 9 * 60_000);
+    expect(session[SESSION_TOUCH_KEY]).toMatchObject({ expiresAt: t0 + 9 * 60_000 });
+    expect((session[SESSION_VAULT_KEY] as { expiresAt: number }).expiresAt).toBe(t0 + 5 * 60_000); // untouched
 
     clockAt(t0 + 8 * 60_000); // past the original expiry, within the extended one
     expect(await saveDraftAfterRefresh(d)).toEqual({ ok: true });

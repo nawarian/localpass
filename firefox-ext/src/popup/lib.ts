@@ -10,13 +10,7 @@
 
 import type { Config, Entry, Vault } from "@localpass/core";
 import { addEntry, deleteEntry, withPreservedFields } from "@localpass/core/dist/vault.js";
-import {
-  SESSION_VAULT_KEY,
-  clearPendingCredentials,
-  pullAndDecrypt,
-  readSession,
-  type Session,
-} from "../shared/vault-store";
+import { POPUP_UI_KEY, dropSession, pullAndDecrypt, readSession, type Session } from "../shared/vault-store";
 
 export {
   base64ToBytes,
@@ -34,25 +28,24 @@ export {
 
 export type UIState = "no_config" | "no_vault" | "locked" | "unlocked";
 
-const POPUP_UI_KEY = "localpass:popup_ui";
 const SITES_PROMPTED_KEY = "localpass:sites_prompted";
 
 // ---------- settings & session cache ----------
 
 export async function loadCachedVault(): Promise<Session | null> {
-  // When auto-lock expired (or the session has an older shape), drop the
-  // transient UI snapshot too: it may hold a half-typed draft/password.
-  return readSession(clearPopupUI);
+  // When auto-lock expired (or the session has an older shape), readSession
+  // drops the transient UI snapshot too: it may hold a half-typed draft.
+  return readSession();
 }
 
 /**
  * The first step of a popup save/delete: pull and decrypt with the session
- * key. Drops the UI snapshot like loadCachedVault when the session expired;
- * on `locked` the popup shows the Locked screen and keeps its draft in
- * memory (re-snapshotted while locked) so the user can unlock and retry.
+ * key. On `locked` the session and the UI snapshot are gone; the popup shows
+ * the Locked screen and keeps its draft in component state only (never in
+ * storage, see snapshotFor) so the user can unlock and retry, or discard it.
  */
 export function refreshForSave(): ReturnType<typeof pullAndDecrypt> {
-  return pullAndDecrypt(clearPopupUI);
+  return pullAndDecrypt();
 }
 
 /** Edit-form input handler: typing in a draft is activity, so it extends the session. */
@@ -64,12 +57,9 @@ export function draftChangeHandler(set: (next: EditDraft) => void): (next: EditD
 }
 
 export async function clearCachedVault(): Promise<void> {
-  await browser.storage.session.remove(SESSION_VAULT_KEY);
-  // Locking / clearing the vault must also drop any transient UI snapshot and
-  // unsaved generated passwords, so a leftover draft or password can't
-  // resurface on reopen.
-  await clearPopupUI();
-  await clearPendingCredentials();
+  // Locking also drops the transient UI snapshot and unsaved generated
+  // passwords, so a leftover draft or password can't resurface on reopen.
+  await dropSession();
 }
 
 // ---------- transient popup UI snapshot ----------
@@ -87,6 +77,28 @@ export interface PopupUISnapshot {
   nextCustomId: number;
   // Primary (unlock) password being typed on the locked screen, pre-auth.
   lockedPassword: string;
+}
+
+/**
+ * What the popup snapshots for its current state. While locked only the
+ * typed unlock password is kept: a draft kept by a save that found the vault
+ * locked stays in component state, so its secrets never sit in storage
+ * without a session (and a stale draft can't return after the next unlock).
+ */
+export function snapshotFor(
+  uiState: UIState,
+  s: { searchQuery: string; selectedKey: string | null; editDraft: EditDraft | null; lockedPassword: string },
+): PopupUISnapshot {
+  if (uiState === "locked") {
+    return { searchQuery: "", selectedKey: null, editDraft: null, nextCustomId: 1, lockedPassword: s.lockedPassword };
+  }
+  return {
+    searchQuery: s.searchQuery,
+    selectedKey: s.selectedKey,
+    editDraft: s.editDraft,
+    nextCustomId: s.editDraft ? s.editDraft.custom.reduce((m, c) => Math.max(m, c.id + 1), 1) : 1,
+    lockedPassword: "",
+  };
 }
 
 export async function loadPopupUI(): Promise<PopupUISnapshot | null> {

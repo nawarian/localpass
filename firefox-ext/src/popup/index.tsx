@@ -38,6 +38,7 @@ import {
   renameConfirmMessage,
   savePopupUI,
   saveKind,
+  snapshotFor,
   send,
   STANDARD_KEYS,
   touchVault,
@@ -264,10 +265,15 @@ function Locked({
   initialPassword,
   onPasswordChange,
   onUnlock,
+  keptDraft,
+  onDiscardDraft,
 }: {
   initialPassword: string;
   onPasswordChange: (pw: string) => void;
   onUnlock: (vault: Vault) => void;
+  /** A draft a save kept when it found the vault locked (in memory only). */
+  keptDraft: EditDraft | null;
+  onDiscardDraft: () => void;
 }) {
   const [password, setPassword] = useState(initialPassword);
   const [error, setError] = useState("");
@@ -360,6 +366,17 @@ function Locked({
         >
           {refreshing ? "Refreshing…" : "Refresh from S3"}
         </button>
+
+        {keptDraft && (
+          <div class="mt-5 w-full max-w-xs flex items-center justify-between gap-3 text-xs text-text-muted">
+            <span>
+              Unsaved changes to “{keptDraft.key.trim() || "a new item"}” are kept until you unlock or close this popup.
+            </span>
+            <button type="button" class="shrink-0 underline hover:text-text" onClick={onDiscardDraft}>
+              Discard draft
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1007,13 +1024,9 @@ function App() {
       setUiState(state);
       if (state === "locked") {
         const snap = await loadPopupUI();
+        // Only the typed unlock password: a locked snapshot never holds a
+        // draft (see snapshotFor), so none from before an auto-lock returns.
         if (snap?.lockedPassword) setLockedPassword(snap.lockedPassword);
-        // A draft kept when a save found the vault locked (see saveDraft).
-        if (snap?.editDraft) {
-          ensureNextCustomId(snap.nextCustomId);
-          setSelectedKey(snap.selectedKey);
-          setEditDraft({ ...snap.editDraft, otp: snap.editDraft.otp ?? "" });
-        }
       }
       setHydrated(true);
     })().catch((e) => setBootError((e as Error).message));
@@ -1027,15 +1040,7 @@ function App() {
     if (uiState !== "unlocked" && uiState !== "locked") return;
     if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
     uiWriteTimerRef.current = window.setTimeout(() => {
-      void savePopupUI({
-        searchQuery,
-        selectedKey,
-        editDraft,
-        nextCustomId: editDraft
-          ? editDraft.custom.reduce((m, c) => Math.max(m, c.id + 1), 1)
-          : 1,
-        lockedPassword: uiState === "locked" ? lockedPassword : "",
-      });
+      void savePopupUI(snapshotFor(uiState, { searchQuery, selectedKey, editDraft, lockedPassword }));
     }, 250);
     return () => {
       if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
@@ -1045,7 +1050,8 @@ function App() {
   const onUnlock = useCallback((v: Vault) => {
     setVault(v);
     // Selection and draft are already empty after Lock or a fresh start; when
-    // a save/delete found the vault locked they're kept, so it can be retried.
+    // a save/delete found the vault locked they're kept (in memory only, for
+    // as long as this popup stays open), so it can be retried.
     setSearchQuery("");
     // Unlock succeeded — drop the typed primary password from both state and
     // any snapshot written while locked. The unlocked-state effect re-saves a
@@ -1064,6 +1070,12 @@ function App() {
     // clearCachedVault() also clears the UI snapshot (draft + any password).
     await clearCachedVault();
     setUiState(await determineInitialState());
+  }, []);
+
+  const discardKeptDraft = useCallback(() => {
+    if (!confirm("Discard unsaved changes?")) return;
+    setEditDraft(null);
+    setSelectedKey(null);
   }, []);
 
   const reevaluate = useCallback(async () => {
@@ -1162,8 +1174,9 @@ function App() {
         if (!refreshed.ok) {
           if (refreshed.locked) {
             // The session is gone (idle lock, or the S3 vault was re-encrypted
-            // elsewhere). Show Locked but keep the draft: unlocking derives
-            // the key for the current salt, then the user can retry.
+            // elsewhere). Show Locked but keep the draft in component state
+            // (never in storage): unlocking derives the key for the current
+            // salt, then the user can retry, or discard it from Locked.
             setUiState("locked");
             showSync("error", `${refreshed.error} Your changes are kept: unlock, then save again.`);
             return;
@@ -1300,6 +1313,8 @@ function App() {
         initialPassword={lockedPassword}
         onPasswordChange={setLockedPassword}
         onUnlock={onUnlock}
+        keptDraft={editDraft}
+        onDiscardDraft={discardKeptDraft}
       />
     );
   } else if (vault) {

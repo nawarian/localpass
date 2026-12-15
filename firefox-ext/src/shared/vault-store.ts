@@ -17,6 +17,10 @@ export const CONFIG_KEY = "localpass:config";
 export const VAULT_KEY = "localpass:vault";
 export const SESSION_VAULT_KEY = "localpass:cached_vault";
 export const SETTINGS_KEY = "localpass:settings";
+/** The popup's transient UI snapshot (see popup/lib.ts), wiped with the session. */
+export const POPUP_UI_KEY = "localpass:popup_ui";
+/** Sliding-expiry bumps, kept apart from the session so a touch never rewrites it. */
+export const SESSION_TOUCH_KEY = "localpass:session_touch";
 const DEFAULT_AUTO_LOCK_MIN = 5;
 const VAULT_LOCK_NAME = "localpass:vault-write";
 
@@ -44,6 +48,19 @@ export interface CachedVault {
   key: string;
   /** base64 of the 16-byte salt the key was derived with (the vault blob's). */
   salt: string;
+  /** Random id of this session; a touch record only extends the session it names. */
+  sid: string;
+  expiresAt: number;
+}
+
+/**
+ * A sliding-expiry bump for the session `sid`. It lives under its own key, so
+ * touching never writes the session (key, salt or vault): a touch racing a
+ * Lock can't bring the session back, and one racing a save can't write an
+ * older vault over the newer one. A record naming another sid is ignored.
+ */
+interface SessionTouch {
+  sid: string;
   expiresAt: number;
 }
 
@@ -81,7 +98,7 @@ export async function setVaultBytesB64(b64: string, keepSession = false): Promis
   if (!keepSession) {
     // New bytes may have been encrypted with a different password, so the
     // previously cached unlocked vault is no longer valid. Force re-unlock.
-    await browser.storage.session.remove(SESSION_VAULT_KEY);
+    await dropSession();
   }
 }
 
@@ -92,29 +109,57 @@ export async function saveCachedVault(v: Vault, key: VaultKey): Promise<void> {
     vault: v,
     key: bytesToBase64(key.key),
     salt: bytesToBase64(key.salt),
+    sid: randomId(),
     expiresAt,
   };
   await browser.storage.session.set({ [SESSION_VAULT_KEY]: payload });
 }
 
+function randomId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /**
- * The unlocked session, or null when locked. Drops (locks) an expired session
- * and one in an older shape: one that held the plaintext primary password, or
- * has no key, so a password cached by an older version never lingers.
- * `onDrop` runs after such a drop, for callers that keep more state to wipe
- * (the popup's UI snapshot).
+ * Lock: remove the session and everything that must not outlive it (sliding-
+ * expiry record, the popup's UI snapshot, unsaved generated passwords). Every
+ * lock path goes through here: Lock, idle auto-lock, a dropped older-shape
+ * session, a pull, and a key that no longer opens the pulled vault.
  */
-export async function readSession(onDrop?: () => Promise<void>): Promise<Session | null> {
+export async function dropSession(): Promise<void> {
+  await browser.storage.session.remove(SESSION_VAULT_KEY);
+  await browser.storage.session.remove(SESSION_TOUCH_KEY);
+  await browser.storage.session.remove(POPUP_UI_KEY);
+  await clearPendingCredentials();
+}
+
+/**
+ * The stored session if it is live, else null. Drops (locks) an expired
+ * session and one in an older shape: one that held the plaintext primary
+ * password, or has no key/sid, so a password cached by an older version
+ * never lingers.
+ */
+async function readLiveSession(): Promise<CachedVault | null> {
   const result = await browser.storage.session.get(SESSION_VAULT_KEY);
   const cached = result[SESSION_VAULT_KEY] as (CachedVault & { primaryPassword?: unknown }) | undefined;
   if (!cached) return null;
-  const legacy = "primaryPassword" in cached || typeof cached.key !== "string" || typeof cached.salt !== "string";
-  if (legacy || Date.now() >= cached.expiresAt) {
-    await browser.storage.session.remove(SESSION_VAULT_KEY);
-    await clearPendingCredentials();
-    await onDrop?.();
+  const legacy =
+    "primaryPassword" in cached ||
+    typeof cached.key !== "string" ||
+    typeof cached.salt !== "string" ||
+    typeof cached.sid !== "string";
+  const touch = (await browser.storage.session.get(SESSION_TOUCH_KEY))[SESSION_TOUCH_KEY] as SessionTouch | undefined;
+  const expiresAt = !legacy && touch?.sid === cached.sid ? Math.max(cached.expiresAt, touch.expiresAt) : cached.expiresAt;
+  if (legacy || !(Date.now() < expiresAt)) {
+    await dropSession();
     return null;
   }
+  return cached;
+}
+
+/** The unlocked session, or null when locked (see readLiveSession). */
+export async function readSession(): Promise<Session | null> {
+  const cached = await readLiveSession();
+  if (!cached) return null;
   return { vault: cached.vault, key: { key: base64ToBytes(cached.key), salt: base64ToBytes(cached.salt) } };
 }
 
@@ -143,19 +188,17 @@ export function base64ToBytes(b64: string): Uint8Array {
 }
 
 /**
- * Sliding-expiry bump on a genuine user interaction: push `expiresAt` forward
- * so an actively-used vault doesn't lock mid-task. Never revives an expired
- * session, and rewrites only `expiresAt`.
+ * Sliding-expiry bump on a genuine user interaction, so an actively-used vault
+ * doesn't lock mid-task. It checks the session like readSession (an expired
+ * or older-shape one is dropped, never extended) and then writes only a
+ * SessionTouch for that session's sid, never the session itself.
  */
 export async function touchSession(): Promise<void> {
-  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
-  const cached = result[SESSION_VAULT_KEY] as CachedVault | undefined;
-  if (!cached) return;
-  if (Date.now() >= cached.expiresAt) return; // don't revive an expired vault
   const minutes = (await getSettings()).autoLockMinutes;
-  await browser.storage.session.set({
-    [SESSION_VAULT_KEY]: { ...cached, expiresAt: Date.now() + minutes * 60_000 },
-  });
+  const cached = await readLiveSession();
+  if (!cached) return;
+  const touch: SessionTouch = { sid: cached.sid, expiresAt: Date.now() + minutes * 60_000 };
+  await browser.storage.session.set({ [SESSION_TOUCH_KEY]: touch });
 }
 
 // ---------- cross-context write lock ----------
@@ -210,7 +253,12 @@ export async function pushToS3(): Promise<Result> {
   }
 }
 
-export async function pullFromS3(): Promise<Result> {
+/**
+ * Download the vault from S3 into storage.local. This drops the session
+ * (dropSession) unless `keepSession`: only pullAndDecrypt keeps it, because it
+ * replaces it right away or drops it itself.
+ */
+export async function pullFromS3(keepSession = false): Promise<Result> {
   const cfg = await loadConfig();
   if (!cfg) return { ok: false, error: "No config saved." };
   if (!cfg.s3_bucket || !cfg.s3_key || !cfg.aws_access_key_id || !cfg.aws_secret_access_key) {
@@ -225,7 +273,7 @@ export async function pullFromS3(): Promise<Result> {
       accessKeyId: cfg.aws_access_key_id,
       secretAccessKey: cfg.aws_secret_access_key,
     });
-    await setVaultBytesB64(bytesToBase64(data));
+    await setVaultBytesB64(bytesToBase64(data), keepSession);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -236,7 +284,8 @@ export async function pullFromS3(): Promise<Result> {
  * Pull the latest vault from S3 and decrypt it with the session key (no KDF),
  * as the first step of a save. Returns the key to persist with.
  *
- * The pull drops the session as before. If the remote blob has another salt
+ * A successful pull replaces the session's vault in place; when the key
+ * can't open the pulled blob the session is dropped (dropSession). If the remote blob has another salt
  * (a password change, or a save by an older LocalPass, which re-salts every
  * time) the key can't open it: the vault stays locked and the user unlocks
  * again with the password, which derives the key for the new salt.
@@ -244,15 +293,15 @@ export async function pullFromS3(): Promise<Result> {
  * `locked: true` marks every failure that leaves no session (expired, locked,
  * or a key that no longer opens the S3 vault): the caller should show the
  * Locked screen, and the popup keeps its draft so the save can be retried
- * after unlocking. `onDrop` is passed to readSession (the popup's UI wipe).
+ * after unlocking (in memory only).
  */
-export async function pullAndDecrypt(
-  onDrop?: () => Promise<void>,
-): Promise<{ ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string; locked?: true }> {
-  const session = await readSession(onDrop);
+export async function pullAndDecrypt(): Promise<
+  { ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string; locked?: true }
+> {
+  const session = await readSession();
   if (!session) return { ok: false, error: "Vault is locked.", locked: true };
   const { key } = session;
-  const pullRes = await pullFromS3();
+  const pullRes = await pullFromS3(true);
   if (!pullRes.ok) return { ok: false, error: pullRes.error };
   const b64 = await getVaultBytesB64();
   if (!b64) return { ok: false, error: "No vault data after refresh." };
@@ -261,6 +310,9 @@ export async function pullAndDecrypt(
     await saveCachedVault(fresh, key);
     return { ok: true, vault: fresh, key };
   } catch (err) {
+    // The pulled bytes are in storage.local, so the session's vault is stale
+    // and its key may not open them: lock, with the same cleanup as any lock.
+    await dropSession();
     if (err instanceof SaltMismatchError) {
       return {
         ok: false,
