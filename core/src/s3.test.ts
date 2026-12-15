@@ -132,6 +132,12 @@ describe("requests", () => {
     expect(Array.from(await s3Download(AWS))).toEqual([9, 8, 7]);
   });
 
+  it("bypasses the HTTP cache so a pull never returns a stale vault", async () => {
+    const f = mockFetch(new Response(new Uint8Array([1]), { status: 200 }));
+    await s3Download(AWS);
+    expect(f.mock.calls[0][1]?.cache).toBe("no-store");
+  });
+
   it("turns S3 XML errors into S3Error with the error code", async () => {
     mockFetch(
       new Response("<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>", {
