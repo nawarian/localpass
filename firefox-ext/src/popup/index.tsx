@@ -30,10 +30,11 @@ import {
   maybeRequestSitesPermission,
   newDraft,
   nextPaint,
+  draftChangeHandler,
   persistVault,
-  pullAndDecrypt,
   pullFromS3,
   pushToS3,
+  refreshForSave,
   renameConfirmMessage,
   savePopupUI,
   saveKind,
@@ -1007,6 +1008,12 @@ function App() {
       if (state === "locked") {
         const snap = await loadPopupUI();
         if (snap?.lockedPassword) setLockedPassword(snap.lockedPassword);
+        // A draft kept when a save found the vault locked (see saveDraft).
+        if (snap?.editDraft) {
+          ensureNextCustomId(snap.nextCustomId);
+          setSelectedKey(snap.selectedKey);
+          setEditDraft({ ...snap.editDraft, otp: snap.editDraft.otp ?? "" });
+        }
       }
       setHydrated(true);
     })().catch((e) => setBootError((e as Error).message));
@@ -1037,8 +1044,8 @@ function App() {
 
   const onUnlock = useCallback((v: Vault) => {
     setVault(v);
-    setSelectedKey(null);
-    setEditDraft(null);
+    // Selection and draft are already empty after Lock or a fresh start; when
+    // a save/delete found the vault locked they're kept, so it can be retried.
     setSearchQuery("");
     // Unlock succeeded — drop the typed primary password from both state and
     // any snapshot written while locked. The unlocked-state effect re-saves a
@@ -1151,8 +1158,16 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt();
+        const refreshed = await refreshForSave();
         if (!refreshed.ok) {
+          if (refreshed.locked) {
+            // The session is gone (idle lock, or the S3 vault was re-encrypted
+            // elsewhere). Show Locked but keep the draft: unlocking derives
+            // the key for the current salt, then the user can retry.
+            setUiState("locked");
+            showSync("error", `${refreshed.error} Your changes are kept: unlock, then save again.`);
+            return;
+          }
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
         }
@@ -1204,8 +1219,16 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt();
+        const refreshed = await refreshForSave();
         if (!refreshed.ok) {
+          if (refreshed.locked) {
+            // The session is gone (idle lock, or the S3 vault was re-encrypted
+            // elsewhere). Show Locked but keep the selection: unlocking derives
+            // the key for the current salt, then the user can retry.
+            setUiState("locked");
+            showSync("error", `${refreshed.error} Unlock, then delete again.`);
+            return;
+          }
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
         }
@@ -1295,7 +1318,7 @@ function App() {
         }}
         onEdit={startEdit}
         onDuplicate={startDuplicate}
-        onDraftChange={setEditDraft}
+        onDraftChange={draftChangeHandler(setEditDraft)}
         onCancelEdit={() => setEditDraft(null)}
         onSave={saveDraft}
         onDelete={deleteSelected}

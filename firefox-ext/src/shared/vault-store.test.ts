@@ -29,7 +29,18 @@ import { loadStore, saveStore } from "@localpass/core/dist/store.js";
 import { saltOf } from "@localpass/core/dist/vault-key.js";
 import { addEntry } from "@localpass/core/dist/vault.js";
 import type { Vault } from "@localpass/core";
-import { clearCachedVault, loadCachedVault } from "../popup/lib";
+import {
+  applyDraft,
+  clearCachedVault,
+  draftChangeHandler,
+  draftToEntry,
+  loadCachedVault,
+  loadPopupUI,
+  newDraft,
+  refreshForSave,
+  savePopupUI,
+  type EditDraft,
+} from "../popup/lib";
 import { saveFromSubmit, setPending } from "../background/signup";
 import {
   CONFIG_KEY,
@@ -41,6 +52,7 @@ import {
   pullAndDecrypt,
   pushToS3,
   readSession,
+  touchSession,
   unlockVault,
 } from "./vault-store";
 
@@ -69,7 +81,15 @@ function area(data: Store) {
   };
 }
 
-vi.stubGlobal("browser", { storage: { local: area(local), session: area(session) } });
+// The popup's VAULT_TOUCH goes to the background's handler (touchSession).
+let lastMessage: Promise<unknown> = Promise.resolve();
+const runtime = {
+  sendMessage: vi.fn((msg: { type: string }) => {
+    lastMessage = msg.type === "VAULT_TOUCH" ? touchSession().then(() => true) : Promise.resolve(null);
+    return lastMessage;
+  }),
+};
+vi.stubGlobal("browser", { storage: { local: area(local), session: area(session) }, runtime });
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
@@ -109,6 +129,7 @@ beforeEach(() => {
   remote = null;
   uploads.length = 0;
   kdf.mockClear();
+  vi.restoreAllMocks();
 });
 
 describe("unlock", () => {
@@ -172,7 +193,7 @@ describe("locking wipes the key", () => {
     await clearCachedVault();
     expect(session[SESSION_VAULT_KEY]).toBeUndefined();
     expect(await readSession()).toBeNull();
-    expect(await pullAndDecrypt()).toEqual({ ok: false, error: "Vault is locked." });
+    expect(await pullAndDecrypt()).toEqual({ ok: false, error: "Vault is locked.", locked: true });
   }, T);
 
   it("idle auto-lock", async () => {
@@ -209,5 +230,102 @@ describe("vault re-encrypted elsewhere", () => {
     expect(await popupSave(() => {})).toEqual({ ok: true });
     expect(kdf).not.toHaveBeenCalled();
     expect(hex(saltOf(remote!))).toBe(hex(saltOf(newBytes)));
+  }, T);
+});
+
+// ---------- the popup's save when the session is gone ----------
+//
+// The popup (index.tsx) runs: refreshForSave(); on `locked` it shows the
+// Locked screen and keeps editDraft (snapshotted while locked); after unlock
+// the draft is still there and Save runs the same pipeline again.
+
+function draft(): EditDraft {
+  return { ...newDraft(), key: "gitlab", password: "new-secret" };
+}
+
+/** The popup's saveDraft after the refresh step. */
+async function saveDraftAfterRefresh(d: EditDraft) {
+  const refreshed = await refreshForSave();
+  if (!refreshed.ok) return refreshed;
+  const conflict = applyDraft(refreshed.vault, d, draftToEntry(d, d.createdAt));
+  if (conflict) return { ok: false as const, error: conflict };
+  const persisted = await persistVault(refreshed.vault, refreshed.key);
+  if (!persisted.ok) return persisted;
+  return pushToS3();
+}
+
+/** What the popup's snapshot effect writes. */
+function snapshot(d: EditDraft | null, lockedPassword = "") {
+  return savePopupUI({ searchQuery: "", selectedKey: null, editDraft: d, nextCustomId: 1, lockedPassword });
+}
+
+function clockAt(t: number) {
+  vi.spyOn(Date, "now").mockReturnValue(t);
+}
+
+describe("a save that finds the vault locked keeps the draft", () => {
+  it("salt changed elsewhere: locked result, draft kept, save works after unlocking again", async () => {
+    await unlockVault(await seed(), PW);
+    const d = draft();
+    await snapshot(d);
+    // An older LocalPass saved: same password, new salt.
+    remote = await saveStore(sampleVault(), PW);
+    const newSalt = hex(saltOf(remote));
+
+    const res = await saveDraftAfterRefresh(d);
+    expect(res).toMatchObject({ ok: false, locked: true });
+    expect(!res.ok && res.error).toMatch(/re-encrypted elsewhere/);
+    expect(await readSession()).toBeNull();
+    expect(uploads).toHaveLength(0);
+
+    // Locked screen: the snapshot effect re-saves the kept draft while locked,
+    // so it also survives the popup closing.
+    await snapshot(d, "typed");
+    expect((await loadPopupUI())?.editDraft).toEqual(d);
+
+    // Unlock (derives the key for the new salt), then Save again.
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    expect(await saveDraftAfterRefresh(d)).toEqual({ ok: true });
+    const saved = await loadStore(remote!, PW);
+    expect(Object.keys(saved.entries).sort()).toEqual(["github", "gitlab"]);
+    expect(saved.entries.gitlab.metadata.password).toBe("new-secret");
+    expect(hex(saltOf(remote!))).toBe(newSalt);
+  }, T);
+
+  it("session expired mid-edit: locked result, snapshot wiped, draft kept, save works after unlocking", async () => {
+    const t0 = Date.now();
+    clockAt(t0);
+    await unlockVault(await seed(), PW);
+    const d = draft();
+    await snapshot(d);
+
+    clockAt(t0 + 6 * 60_000); // past the 5-minute auto-lock, no input in between
+    const res = await saveDraftAfterRefresh(d);
+    expect(res).toEqual({ ok: false, error: "Vault is locked.", locked: true });
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(await loadPopupUI()).toBeNull(); // clearPopupUI ran, as in loadCachedVault
+    expect(uploads).toHaveLength(0);
+
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    expect(await saveDraftAfterRefresh(d)).toEqual({ ok: true });
+    expect((await loadStore(remote!, PW)).entries.gitlab.metadata.password).toBe("new-secret");
+  }, T);
+
+  it("typing in the edit form extends the session", async () => {
+    const t0 = Date.now();
+    clockAt(t0);
+    await unlockVault(await seed(), PW);
+    const d = draft();
+
+    clockAt(t0 + 4 * 60_000);
+    const set = vi.fn();
+    draftChangeHandler(set)({ ...d, notes: "typing" });
+    await lastMessage;
+    expect(set).toHaveBeenCalledWith({ ...d, notes: "typing" });
+    expect(runtime.sendMessage).toHaveBeenCalledWith({ type: "VAULT_TOUCH", payload: undefined });
+    expect((session[SESSION_VAULT_KEY] as { expiresAt: number }).expiresAt).toBe(t0 + 9 * 60_000);
+
+    clockAt(t0 + 8 * 60_000); // past the original expiry, within the extended one
+    expect(await saveDraftAfterRefresh(d)).toEqual({ ok: true });
   }, T);
 });

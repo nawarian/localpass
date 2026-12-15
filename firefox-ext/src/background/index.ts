@@ -14,11 +14,11 @@ import {
   CONFIG_KEY,
   SESSION_VAULT_KEY,
   VAULT_KEY,
-  getSettings,
   getVaultBytesB64,
   loadConfig,
   readSession,
   setVaultBytesB64,
+  touchSession,
 } from "../shared/vault-store";
 import {
   discardPending,
@@ -39,26 +39,8 @@ async function readCachedVault(): Promise<Vault | null> {
   return (await readSession())?.vault ?? null;
 }
 
-/**
- * Sliding-expiry bump: on a genuine user interaction, push `expiresAt` forward
- * so an actively-used vault doesn't lock mid-task. Never resurrects an
- * already-expired vault (lazy expiry has likely cleared it, but we guard
- * anyway) and never touches the key/vault fields — expiry-only rewrite,
- * so every other field is preserved verbatim.
- */
-async function touchCachedVault(): Promise<void> {
-  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
-  const cached = result[SESSION_VAULT_KEY] as
-    | { vault: Vault; key?: string; salt?: string; expiresAt: number }
-    | undefined;
-  if (!cached) return;
-  if (Date.now() >= cached.expiresAt) return; // don't revive an expired vault
-  const minutes = (await getSettings()).autoLockMinutes;
-  const expiresAt = Date.now() + minutes * 60_000;
-  await browser.storage.session.set({
-    [SESSION_VAULT_KEY]: { ...cached, expiresAt },
-  });
-}
+/** Sliding-expiry bump (see touchSession). */
+const touchCachedVault = touchSession;
 
 function hostnameOf(raw: string): string | null {
   if (!raw) return null;

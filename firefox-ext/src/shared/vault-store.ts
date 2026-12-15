@@ -142,6 +142,22 @@ export function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Sliding-expiry bump on a genuine user interaction: push `expiresAt` forward
+ * so an actively-used vault doesn't lock mid-task. Never revives an expired
+ * session, and rewrites only `expiresAt`.
+ */
+export async function touchSession(): Promise<void> {
+  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
+  const cached = result[SESSION_VAULT_KEY] as CachedVault | undefined;
+  if (!cached) return;
+  if (Date.now() >= cached.expiresAt) return; // don't revive an expired vault
+  const minutes = (await getSettings()).autoLockMinutes;
+  await browser.storage.session.set({
+    [SESSION_VAULT_KEY]: { ...cached, expiresAt: Date.now() + minutes * 60_000 },
+  });
+}
+
 // ---------- cross-context write lock ----------
 
 /**
@@ -224,12 +240,17 @@ export async function pullFromS3(): Promise<Result> {
  * (a password change, or a save by an older LocalPass, which re-salts every
  * time) the key can't open it: the vault stays locked and the user unlocks
  * again with the password, which derives the key for the new salt.
+ *
+ * `locked: true` marks every failure that leaves no session (expired, locked,
+ * or a key that no longer opens the S3 vault): the caller should show the
+ * Locked screen, and the popup keeps its draft so the save can be retried
+ * after unlocking. `onDrop` is passed to readSession (the popup's UI wipe).
  */
-export async function pullAndDecrypt(): Promise<
-  { ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string }
-> {
-  const session = await readSession();
-  if (!session) return { ok: false, error: "Vault is locked." };
+export async function pullAndDecrypt(
+  onDrop?: () => Promise<void>,
+): Promise<{ ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string; locked?: true }> {
+  const session = await readSession(onDrop);
+  if (!session) return { ok: false, error: "Vault is locked.", locked: true };
   const { key } = session;
   const pullRes = await pullFromS3();
   if (!pullRes.ok) return { ok: false, error: pullRes.error };
@@ -243,6 +264,7 @@ export async function pullAndDecrypt(): Promise<
     if (err instanceof SaltMismatchError) {
       return {
         ok: false,
+        locked: true,
         error:
           "The vault on S3 was re-encrypted elsewhere (new password, or an older LocalPass). Unlock again with your primary password.",
       };
@@ -251,7 +273,8 @@ export async function pullAndDecrypt(): Promise<
     if (/wrong primary password|WRONG_PASSWORD/i.test(msg)) {
       return {
         ok: false,
-        error: "The vault on S3 no longer opens with this session's key. Lock and unlock again.",
+        locked: true,
+        error: "The vault on S3 no longer opens with this session's key. Unlock again with your primary password.",
       };
     }
     return { ok: false, error: msg };

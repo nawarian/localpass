@@ -10,7 +10,13 @@
 
 import type { Config, Entry, Vault } from "@localpass/core";
 import { addEntry, deleteEntry, withPreservedFields } from "@localpass/core/dist/vault.js";
-import { SESSION_VAULT_KEY, clearPendingCredentials, readSession, type Session } from "../shared/vault-store";
+import {
+  SESSION_VAULT_KEY,
+  clearPendingCredentials,
+  pullAndDecrypt,
+  readSession,
+  type Session,
+} from "../shared/vault-store";
 
 export {
   base64ToBytes,
@@ -37,6 +43,24 @@ export async function loadCachedVault(): Promise<Session | null> {
   // When auto-lock expired (or the session has an older shape), drop the
   // transient UI snapshot too: it may hold a half-typed draft/password.
   return readSession(clearPopupUI);
+}
+
+/**
+ * The first step of a popup save/delete: pull and decrypt with the session
+ * key. Drops the UI snapshot like loadCachedVault when the session expired;
+ * on `locked` the popup shows the Locked screen and keeps its draft in
+ * memory (re-snapshotted while locked) so the user can unlock and retry.
+ */
+export function refreshForSave(): ReturnType<typeof pullAndDecrypt> {
+  return pullAndDecrypt(clearPopupUI);
+}
+
+/** Edit-form input handler: typing in a draft is activity, so it extends the session. */
+export function draftChangeHandler(set: (next: EditDraft) => void): (next: EditDraft) => void {
+  return (next) => {
+    touchVault();
+    set(next);
+  };
 }
 
 export async function clearCachedVault(): Promise<void> {
