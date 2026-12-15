@@ -78,7 +78,10 @@ export async function s3LastModified(config: S3Config): Promise<Date | undefined
 async function s3Request(config: S3Config, method: "GET" | "PUT" | "HEAD", body?: Uint8Array): Promise<Response> {
   const url = objectUrl(config);
   const headers = await signRequest(config, method, url, body ?? new Uint8Array(0), new Date());
-  const res = await fetch(url, { method, headers, body: body as BodyInit | undefined });
+  // no-store: S3 sends no Cache-Control, so the browser may otherwise answer a
+  // GET from its HTTP cache. Every write pulls → merges → pushes, and a stale
+  // pull would push a vault missing the previous save's entry.
+  const res = await fetch(url, { method, headers, body: body as BodyInit | undefined, cache: "no-store" });
   if (!res.ok) throw await toS3Error(res, method);
   return res;
 }
