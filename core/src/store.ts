@@ -5,6 +5,7 @@
  */
 
 import { decrypt, encrypt } from "./crypto.js";
+import { decryptWithKey, deriveVaultKey, encryptWithKey, saltOf, type VaultKey } from "./vault-key.js";
 import type { Vault } from "./vault.js";
 import { SUPPORTED_VAULT_VERSION, ensureIds, newVault } from "./vault.js";
 
@@ -31,15 +32,21 @@ export async function loadStore(
     return newVault();
   }
 
-  const plaintext = await decrypt(data, primaryPassword);
-  const text = new TextDecoder().decode(plaintext);
-  const vault: Vault = JSON.parse(text);
+  return parseVault(await decrypt(data, primaryPassword));
+}
 
+function parseVault(plaintext: Uint8Array): Vault {
+  const vault: Vault = JSON.parse(new TextDecoder().decode(plaintext));
   if (!vault.entries) {
     vault.entries = {};
   }
-
   return vault;
+}
+
+function serializeVault(vault: Vault): Uint8Array {
+  if (vault.version > SUPPORTED_VAULT_VERSION) throw new VaultVersionError(vault.version);
+  ensureIds(vault);
+  return new TextEncoder().encode(JSON.stringify(vault));
 }
 
 /**
@@ -52,9 +59,39 @@ export async function saveStore(
   vault: Vault,
   primaryPassword: string
 ): Promise<Uint8Array> {
-  if (vault.version > SUPPORTED_VAULT_VERSION) throw new VaultVersionError(vault.version);
-  ensureIds(vault);
-  const json = JSON.stringify(vault);
-  const plaintext = new TextEncoder().encode(json);
-  return await encrypt(plaintext, primaryPassword);
+  return await encrypt(serializeVault(vault), primaryPassword);
+}
+
+/**
+ * Unlock: derive the key from the password and the blob's own salt (one KDF
+ * run) and decrypt. Returns the key so later loads and saves can skip the
+ * KDF. For empty data (no vault yet) returns a new vault and a key with a
+ * fresh salt.
+ */
+export async function unlockStore(
+  data: Uint8Array | undefined,
+  primaryPassword: string,
+): Promise<{ vault: Vault; key: VaultKey }> {
+  if (!data || data.length === 0) {
+    return { vault: newVault(), key: await deriveVaultKey(primaryPassword) };
+  }
+  const key = await deriveVaultKey(primaryPassword, saltOf(data));
+  return { vault: parseVault(await decryptWithKey(data, key)), key };
+}
+
+/**
+ * Decrypt and parse with an already-derived key (no KDF). Throws
+ * SaltMismatchError when the blob was re-salted since the key was derived.
+ */
+export async function loadStoreWithKey(data: Uint8Array | undefined, key: VaultKey): Promise<Vault> {
+  if (!data || data.length === 0) return newVault();
+  return parseVault(await decryptWithKey(data, key));
+}
+
+/**
+ * Like saveStore, but encrypts under an already-derived key, reusing its salt
+ * (fresh nonce, no KDF). The output decrypts with the password as usual.
+ */
+export async function saveStoreWithKey(vault: Vault, key: VaultKey): Promise<Uint8Array> {
+  return await encryptWithKey(serializeVault(vault), key);
 }

@@ -12,14 +12,12 @@ import type { Vault } from "@localpass/core";
 import { addEntry } from "@localpass/core/dist/vault.js";
 import {
   PENDING_CREDENTIALS_KEY,
-  SESSION_VAULT_KEY,
-  clearPendingCredentials,
   loadPendingCredentials,
   persistVault,
   pullAndDecrypt,
   pushToS3,
+  readSession,
   withVaultLock,
-  type CachedVault,
   type PendingCredential,
   type SaveCredentialResult,
 } from "../shared/vault-store";
@@ -28,19 +26,6 @@ export type { SaveCredentialResult };
 
 /** A submit that had nothing to save: no generated password was accepted. */
 export type SubmitResult = SaveCredentialResult | { ok: false; skipped: true };
-
-/** The unlocked session (vault + primary password), or null when locked. */
-async function readSession(): Promise<CachedVault | null> {
-  const result = await browser.storage.session.get(SESSION_VAULT_KEY);
-  const cached = result[SESSION_VAULT_KEY] as CachedVault | undefined;
-  if (!cached || !cached.primaryPassword) return null;
-  if (Date.now() >= cached.expiresAt) {
-    await browser.storage.session.remove(SESSION_VAULT_KEY);
-    await clearPendingCredentials();
-    return null;
-  }
-  return cached;
-}
 
 export async function isUnlocked(): Promise<boolean> {
   return (await readSession()) !== null;
@@ -128,11 +113,14 @@ async function commitPending(
       return { ok: false, skipped: true };
     }
 
-    const session = await readSession();
-    if (!session) return { ok: false, error: "Vault is locked." };
-
-    const refreshed = await pullAndDecrypt(session.primaryPassword);
-    if (!refreshed.ok) return { ok: false, error: `Refresh failed: ${refreshed.error}` };
+    // pullAndDecrypt reads the session key (and reports a locked vault).
+    const refreshed = await pullAndDecrypt();
+    if (!refreshed.ok) {
+      const error = `Refresh failed: ${refreshed.error}`;
+      // Carry `locked` so the popup switches to Locked instead of showing
+      // entries with no session behind them.
+      return refreshed.locked ? { ok: false, error, locked: true } : { ok: false, error };
+    }
     const v = refreshed.vault;
 
     const key = uniqueEntryKey(v, origin, username);
@@ -141,7 +129,7 @@ async function commitPending(
     if (username) metadata["username"] = username;
     addEntry(v, key, { metadata, created_at: now, updated_at: now });
 
-    const persistRes = await persistVault(v, session.primaryPassword);
+    const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
     if (!persistRes.ok) return { ok: false, error: persistRes.error };
     await discardPending(origin);
 

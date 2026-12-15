@@ -9,7 +9,6 @@ import { render } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { Entry, Vault } from "@localpass/core";
 import { generateTotp, normalizeOtpInput, type OtpCode } from "@localpass/core/dist/otp.js";
-import { loadStore } from "@localpass/core/dist/store.js";
 import { deleteEntry, getEntry, listKeys } from "@localpass/core/dist/vault.js";
 import type { SaveCredentialResult } from "../shared/vault-store";
 import {
@@ -31,17 +30,20 @@ import {
   maybeRequestSitesPermission,
   newDraft,
   nextPaint,
+  draftChangeHandler,
+  pendingSaveOutcome,
   persistVault,
-  pullAndDecrypt,
   pullFromS3,
   pushToS3,
+  refreshForSave,
   renameConfirmMessage,
   savePopupUI,
-  saveCachedVault,
   saveKind,
+  snapshotFor,
   send,
   STANDARD_KEYS,
   touchVault,
+  unlockVault,
   withVaultLock,
   type EditDraft,
   type UIState,
@@ -264,10 +266,15 @@ function Locked({
   initialPassword,
   onPasswordChange,
   onUnlock,
+  keptDraft,
+  onDiscardDraft,
 }: {
   initialPassword: string;
   onPasswordChange: (pw: string) => void;
-  onUnlock: (vault: Vault, password: string) => void;
+  onUnlock: (vault: Vault) => void;
+  /** A draft a save kept when it found the vault locked (in memory only). */
+  keptDraft: EditDraft | null;
+  onDiscardDraft: () => void;
 }) {
   const [password, setPassword] = useState(initialPassword);
   const [error, setError] = useState("");
@@ -300,11 +307,10 @@ function Locked({
         setUnlocking(false);
         return;
       }
-      const pw = password.trim();
-      const vault = await loadStore(base64ToBytes(b64), pw);
-      await saveCachedVault(vault, pw);
+      // Derives the key once; the session keeps the key, not the password.
+      const vault = await unlockVault(base64ToBytes(b64), password.trim());
       await maybeRequestSitesPermission();
-      onUnlock(vault, pw);
+      onUnlock(vault);
     } catch (err) {
       const msg = (err as Error).message;
       if (/wrong primary password|WRONG_PASSWORD/i.test(msg)) {
@@ -361,6 +367,17 @@ function Locked({
         >
           {refreshing ? "Refreshing…" : "Refresh from S3"}
         </button>
+
+        {keptDraft && (
+          <div class="mt-5 w-full max-w-xs flex items-center justify-between gap-3 text-xs text-text-muted">
+            <span>
+              Unsaved changes to “{keptDraft.key.trim() || "a new item"}” are kept until you unlock or close this popup.
+            </span>
+            <button type="button" class="shrink-0 underline hover:text-text" onClick={onDiscardDraft}>
+              Discard draft
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -940,7 +957,6 @@ function Unlocked({
 function App() {
   const [uiState, setUiState] = useState<UIState>("locked");
   const [vault, setVault] = useState<Vault | null>(null);
-  const [primaryPassword, setPrimaryPassword] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
@@ -978,6 +994,14 @@ function App() {
     }
   }, []);
 
+  // The session is gone: show Locked and drop the decrypted vault from state.
+  // Selection and draft stay in component state only (snapshotFor never
+  // writes them while locked), so a save can be retried after unlocking.
+  const showLockedKeepingDraft = useCallback(() => {
+    setVault(null);
+    setUiState("locked");
+  }, []);
+
   // Bootstrap: adopt a cached unlocked session if present, else figure out
   // which empty/locked state to show. Then rehydrate the transient UI snapshot
   // saved before the popup was last dismissed (search/selection/draft when
@@ -989,7 +1013,6 @@ function App() {
       const cached = await loadCachedVault();
       if (cached) {
         setVault(cached.vault);
-        setPrimaryPassword(cached.primaryPassword);
         setUiState("unlocked");
         // Opening the popup is itself an interaction — extend the idle timer.
         touchVault();
@@ -1010,6 +1033,8 @@ function App() {
       setUiState(state);
       if (state === "locked") {
         const snap = await loadPopupUI();
+        // Only the typed unlock password: a locked snapshot never holds a
+        // draft (see snapshotFor), so none from before an auto-lock returns.
         if (snap?.lockedPassword) setLockedPassword(snap.lockedPassword);
       }
       setHydrated(true);
@@ -1024,26 +1049,23 @@ function App() {
     if (uiState !== "unlocked" && uiState !== "locked") return;
     if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
     uiWriteTimerRef.current = window.setTimeout(() => {
-      void savePopupUI({
-        searchQuery,
-        selectedKey,
-        editDraft,
-        nextCustomId: editDraft
-          ? editDraft.custom.reduce((m, c) => Math.max(m, c.id + 1), 1)
-          : 1,
-        lockedPassword: uiState === "locked" ? lockedPassword : "",
+      void savePopupUI(snapshotFor(uiState, { searchQuery, selectedKey, editDraft, lockedPassword })).then((written) => {
+        // No session behind the Unlocked screen (it ended elsewhere: a pull,
+        // new bytes from the options page, an expiry seen by the background).
+        // The snapshot wasn't written; show Locked and keep the draft in memory.
+        if (!written && uiState === "unlocked") showLockedKeepingDraft();
       });
     }, 250);
     return () => {
       if (uiWriteTimerRef.current !== undefined) clearTimeout(uiWriteTimerRef.current);
     };
-  }, [hydrated, uiState, searchQuery, selectedKey, editDraft, lockedPassword]);
+  }, [hydrated, uiState, searchQuery, selectedKey, editDraft, lockedPassword, showLockedKeepingDraft]);
 
-  const onUnlock = useCallback((v: Vault, password: string) => {
+  const onUnlock = useCallback((v: Vault) => {
     setVault(v);
-    setPrimaryPassword(password);
-    setSelectedKey(null);
-    setEditDraft(null);
+    // Selection and draft are already empty after Lock or a fresh start; when
+    // a save/delete found the vault locked they're kept (in memory only, for
+    // as long as this popup stays open), so it can be retried.
     setSearchQuery("");
     // Unlock succeeded — drop the typed primary password from both state and
     // any snapshot written while locked. The unlocked-state effect re-saves a
@@ -1055,7 +1077,6 @@ function App() {
 
   const onLock = useCallback(async () => {
     setVault(null);
-    setPrimaryPassword(null);
     setSelectedKey(null);
     setSearchQuery("");
     setEditDraft(null);
@@ -1063,6 +1084,12 @@ function App() {
     // clearCachedVault() also clears the UI snapshot (draft + any password).
     await clearCachedVault();
     setUiState(await determineInitialState());
+  }, []);
+
+  const discardKeptDraft = useCallback(() => {
+    if (!confirm("Discard unsaved changes?")) return;
+    setEditDraft(null);
+    setSelectedKey(null);
   }, []);
 
   const reevaluate = useCallback(async () => {
@@ -1089,16 +1116,18 @@ function App() {
         // the shared write lock); pick up the vault it cached afterwards.
         const res = await send<SaveCredentialResult>("PENDING_CREDENTIAL_SAVE", { origin });
         const cached = await loadCachedVault();
-        if (cached) setVault(cached.vault);
-        if (!res.ok) showSync("error", res.error);
-        else if (!res.synced) showSync("error", `Saved as "${res.key}", but ${res.error}`);
-        else showSync("success", `Saved as "${res.key}"`);
+        const outcome = pendingSaveOutcome(res, cached !== null);
+        // A salt mismatch or wrong key ended the session (the pending
+        // credential stays for a retry): show Locked, never stale entries.
+        if (outcome.locked) showLockedKeepingDraft();
+        else if (cached) setVault(cached.vault);
+        showSync(outcome.phase, outcome.message);
       } finally {
         isSyncingRef.current = false;
         await refreshPending();
       }
     },
-    [showSync, refreshPending],
+    [showSync, refreshPending, showLockedKeepingDraft],
   );
 
   const discardPendingCredential = useCallback(
@@ -1128,7 +1157,7 @@ function App() {
 
   const saveDraft = useCallback(async () => {
     if (isSyncingRef.current) return;
-    if (!editDraft || !vault || !primaryPassword) return;
+    if (!editDraft || !vault) return;
     const trimmedKey = editDraft.key.trim();
     if (!trimmedKey) {
       flashToast("Name is required", true);
@@ -1157,8 +1186,17 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt(primaryPassword);
+        const refreshed = await refreshForSave();
         if (!refreshed.ok) {
+          if (refreshed.locked) {
+            // The session is gone (idle lock, or the S3 vault was re-encrypted
+            // elsewhere). Show Locked but keep the draft in component state
+            // (never in storage): unlocking derives the key for the current
+            // salt, then the user can retry, or discard it from Locked.
+            showLockedKeepingDraft();
+            showSync("error", `${refreshed.error} Your changes are kept: unlock, then save again.`);
+            return;
+          }
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
         }
@@ -1174,7 +1212,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, primaryPassword);
+        const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;
@@ -1195,11 +1233,11 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [editDraft, vault, primaryPassword, showSync]);
+  }, [editDraft, vault, showSync, showLockedKeepingDraft]);
 
   const deleteSelected = useCallback(async () => {
     if (isSyncingRef.current) return;
-    if (!vault || !selectedKey || !primaryPassword) return;
+    if (!vault || !selectedKey) return;
     const key = selectedKey;
     if (!confirm(`Delete "${key}"? This cannot be undone.`)) return;
 
@@ -1210,8 +1248,16 @@ function App() {
       await withVaultLock(async () => {
         showSync("working", "Refreshing from S3…");
         await nextPaint();
-        const refreshed = await pullAndDecrypt(primaryPassword);
+        const refreshed = await refreshForSave();
         if (!refreshed.ok) {
+          if (refreshed.locked) {
+            // The session is gone (idle lock, or the S3 vault was re-encrypted
+            // elsewhere). Show Locked but keep the selection: unlocking derives
+            // the key for the current salt, then the user can retry.
+            showLockedKeepingDraft();
+            showSync("error", `${refreshed.error} Unlock, then delete again.`);
+            return;
+          }
           showSync("error", `Refresh failed: ${refreshed.error}`);
           return;
         }
@@ -1229,7 +1275,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, primaryPassword);
+        const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;
@@ -1250,7 +1296,7 @@ function App() {
     } finally {
       isSyncingRef.current = false;
     }
-  }, [vault, selectedKey, primaryPassword, showSync]);
+  }, [vault, selectedKey, showSync, showLockedKeepingDraft]);
 
   const startEdit = useCallback(() => {
     if (!vault || !selectedKey) return;
@@ -1283,6 +1329,8 @@ function App() {
         initialPassword={lockedPassword}
         onPasswordChange={setLockedPassword}
         onUnlock={onUnlock}
+        keptDraft={editDraft}
+        onDiscardDraft={discardKeptDraft}
       />
     );
   } else if (vault) {
@@ -1301,7 +1349,7 @@ function App() {
         }}
         onEdit={startEdit}
         onDuplicate={startDuplicate}
-        onDraftChange={setEditDraft}
+        onDraftChange={draftChangeHandler(setEditDraft)}
         onCancelEdit={() => setEditDraft(null)}
         onSave={saveDraft}
         onDelete={deleteSelected}
