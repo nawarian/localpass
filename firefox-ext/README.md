@@ -149,6 +149,14 @@ Manifest V3 default (`script-src 'self'; upgrade-insecure-requests;`) plus
 It does not allow `eval()`, `new Function` or any script that is not part
 of the package. Content scripts do not use it.
 
+Security note: Firefox cannot scope a CSP to a single extension page, so
+`'wasm-unsafe-eval'` applies to every extension page, including the
+background script that holds the decrypted vault. It permits compiling
+WebAssembly only; `eval()`, `new Function` and remote code stay blocked.
+Content scripts keep Firefox's default CSP. This is an accepted trade-off
+for a much faster unlock (about 4.2 s down to about 0.17 s). Revisit it if
+Firefox allows a per-page CSP, or if the KDF moves to an isolated page.
+
 ## Cleaning
 
 ```sh
