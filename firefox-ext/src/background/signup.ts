@@ -129,7 +129,7 @@ async function commitPending(
     if (username) metadata["username"] = username;
     addEntry(v, key, { metadata, created_at: now, updated_at: now });
 
-    const persistRes = await persistVault(v, refreshed.key);
+    const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
     if (!persistRes.ok) return { ok: false, error: persistRes.error };
     await discardPending(origin);
 

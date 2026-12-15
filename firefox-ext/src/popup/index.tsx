@@ -1212,7 +1212,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, refreshed.key);
+        const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;
@@ -1275,7 +1275,7 @@ function App() {
 
         showSync("working", "Encrypting vault…");
         await nextPaint();
-        const persistRes = await persistVault(v, refreshed.key);
+        const persistRes = await persistVault(v, refreshed.key, refreshed.sid);
         if (!persistRes.ok) {
           showSync("error", persistRes.error);
           return;

@@ -10,7 +10,7 @@
 
 import type { Config, Entry, Vault } from "@localpass/core";
 import { addEntry, deleteEntry, withPreservedFields } from "@localpass/core/dist/vault.js";
-import { POPUP_UI_KEY, dropSession, pullAndDecrypt, readSession, type SaveCredentialResult, type Session } from "../shared/vault-store";
+import { POPUP_UI_KEY, lockSession, pullAndDecrypt, readSession, type SaveCredentialResult, type Session } from "../shared/vault-store";
 
 export {
   base64ToBytes,
@@ -20,7 +20,6 @@ export {
   pullAndDecrypt,
   pullFromS3,
   pushToS3,
-  saveCachedVault,
   unlockVault,
   withVaultLock,
   type Settings,
@@ -90,7 +89,8 @@ export function draftChangeHandler(set: (next: EditDraft) => void): (next: EditD
 export async function clearCachedVault(): Promise<void> {
   // Locking also drops the transient UI snapshot and unsaved generated
   // passwords, so a leftover draft or password can't resurface on reopen.
-  await dropSession();
+  // A save in flight can't bring the session back (see lockSession).
+  await lockSession();
 }
 
 // ---------- transient popup UI snapshot ----------

@@ -127,7 +127,7 @@ async function popupSave(mutate: (v: Vault) => void) {
   const refreshed = await pullAndDecrypt();
   if (!refreshed.ok) return refreshed;
   mutate(refreshed.vault);
-  const persisted = await persistVault(refreshed.vault, refreshed.key);
+  const persisted = await persistVault(refreshed.vault, refreshed.key, refreshed.sid);
   if (!persisted.ok) return persisted;
   return pushToS3();
 }
@@ -342,7 +342,7 @@ async function saveDraftAfterRefresh(d: EditDraft) {
   if (!refreshed.ok) return refreshed;
   const conflict = applyDraft(refreshed.vault, d, draftToEntry(d, d.createdAt));
   if (conflict) return { ok: false as const, error: conflict };
-  const persisted = await persistVault(refreshed.vault, refreshed.key);
+  const persisted = await persistVault(refreshed.vault, refreshed.key, refreshed.sid);
   if (!persisted.ok) return persisted;
   return pushToS3();
 }
@@ -591,5 +591,78 @@ describe("the popup snapshot is never written without a session", () => {
     });
     expect(await snapshot(draft())).toBe(false);
     expect(session[POPUP_UI_KEY]).toBeUndefined();
+  }, T);
+});
+
+describe("pending passwords kept after the session ended expire", () => {
+  it("a pull ends the session; the kept password is aged out autoLockMinutes later", async () => {
+    const t0 = Date.now();
+    clockAt(t0);
+    await unlockVault(await seed(), PW);
+    await setPending("https://example.com", "alice", "generated-pw");
+    // An active session outlives the 5-minute auto-lock; the record is kept.
+    clockAt(t0 + 4 * 60_000);
+    await touchSession();
+    clockAt(t0 + 8 * 60_000);
+    await touchSession();
+    clockAt(t0 + 10 * 60_000);
+    expect(await pullFromS3()).toEqual({ ok: true }); // "Refresh from S3"
+    clockAt(t0 + 14 * 60_000);
+    expect(await pullFromS3()).toEqual({ ok: true }); // another pull while locked doesn't extend it
+    expect(await getPending("https://example.com")).toMatchObject({ password: "generated-pw" });
+    clockAt(t0 + 15 * 60_000 + 1);
+    expect(await readSession()).toBeNull(); // any session read with no session ages it out
+    expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
+    expect(await getPending("https://example.com")).toBeNull();
+  }, T);
+
+  it("a record accepted while locked expires too; a newer one stays", async () => {
+    const t0 = Date.now();
+    clockAt(t0);
+    await setPending("https://old.example", "a", "pw-old");
+    clockAt(t0 + 3 * 60_000);
+    await setPending("https://new.example", "b", "pw-new");
+    clockAt(t0 + 6 * 60_000);
+    expect(await getPending("https://old.example")).toBeNull();
+    expect(await getPending("https://new.example")).toMatchObject({ password: "pw-new" });
+    expect(Object.keys(session[PENDING_CREDENTIALS_KEY] as object)).toEqual(["https://new.example"]);
+  });
+});
+
+describe("a Lock during a save stays locked", () => {
+  it("Lock while the save pulls from S3: no session is re-created and the save reports locked", async () => {
+    await unlockVault(await seed(), PW);
+    duringLocalGet = () => clearCachedVault(); // Lock while pullFromS3 reads the config
+    const now = new Date().toISOString();
+    const res = await popupSave((v) => addEntry(v, "gitlab", { metadata: {}, created_at: now, updated_at: now }));
+    expect(res).toEqual({ ok: false, error: "Vault is locked.", locked: true });
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(await readSession()).toBeNull();
+  }, T);
+
+  it("Lock between the pull and the persist: the bytes are saved, the session isn't re-created", async () => {
+    await unlockVault(await seed(), PW);
+    const refreshed = await pullAndDecrypt();
+    if (!refreshed.ok) throw new Error(refreshed.error);
+    const now = new Date().toISOString();
+    addEntry(refreshed.vault, "gitlab", { metadata: {}, created_at: now, updated_at: now });
+    await clearCachedVault();
+    expect(await persistVault(refreshed.vault, refreshed.key, refreshed.sid)).toEqual({ ok: true });
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(await readSession()).toBeNull();
+    expect(Object.keys((await loadStore(base64ToBytes(local[VAULT_KEY] as string), PW)).entries).sort()).toEqual(["github", "gitlab"]);
+  }, T);
+
+  it("a save for an earlier session doesn't write over the next one", async () => {
+    await unlockVault(await seed(), PW);
+    const refreshed = await pullAndDecrypt();
+    if (!refreshed.ok) throw new Error(refreshed.error);
+    await clearCachedVault();
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    const sid = (session[SESSION_VAULT_KEY] as { sid: string }).sid;
+    refreshed.vault.entries = {};
+    await persistVault(refreshed.vault, refreshed.key, refreshed.sid);
+    expect((session[SESSION_VAULT_KEY] as { sid: string }).sid).toBe(sid);
+    expect(Object.keys((await readSession())!.vault.entries)).toEqual(["github"]);
   }, T);
 });

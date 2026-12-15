@@ -69,6 +69,8 @@ interface SessionTouch {
 export interface Session {
   vault: Vault;
   key: VaultKey;
+  /** The session's id; saves write the session back only while it is the same. */
+  sid: string;
 }
 
 export type Result = { ok: true } | { ok: false; error: string };
@@ -104,17 +106,34 @@ export async function setVaultBytesB64(b64: string, keepSession = false): Promis
   }
 }
 
-export async function saveCachedVault(v: Vault, key: VaultKey): Promise<void> {
-  const settings = await getSettings();
-  const expiresAt = Date.now() + settings.autoLockMinutes * 60_000;
-  const payload: CachedVault = {
+function sessionPayload(v: Vault, key: VaultKey, sid: string, autoLockMinutes: number): CachedVault {
+  return {
     vault: v,
     key: bytesToBase64(key.key),
     salt: bytesToBase64(key.salt),
-    sid: randomId(),
-    expiresAt,
+    sid,
+    expiresAt: Date.now() + autoLockMinutes * 60_000,
   };
-  await browser.storage.session.set({ [SESSION_VAULT_KEY]: payload });
+}
+
+/** Start a new session (new sid). Only unlock does this. */
+async function startSession(v: Vault, key: VaultKey): Promise<void> {
+  const { autoLockMinutes } = await getSettings();
+  await browser.storage.session.set({ [SESSION_VAULT_KEY]: sessionPayload(v, key, randomId(), autoLockMinutes) });
+}
+
+/**
+ * Replace the vault of the live session `sid` (a save is activity, so the
+ * expiry slides too). Compare-and-set: writes only if that same session is
+ * still stored, right before the write, so a session removed meanwhile (Lock,
+ * auto-lock, a pull) is never re-created. Returns whether it wrote.
+ */
+export async function saveCachedVault(sid: string, v: Vault, key: VaultKey): Promise<boolean> {
+  const { autoLockMinutes } = await getSettings();
+  const current = await readLiveSession();
+  if (current?.sid !== sid) return false;
+  await browser.storage.session.set({ [SESSION_VAULT_KEY]: sessionPayload(v, key, sid, autoLockMinutes) });
+  return true;
 }
 
 function randomId(): string {
@@ -129,9 +148,13 @@ function randomId(): string {
  * opens the pulled vault.
  */
 async function endSession(): Promise<void> {
+  const hadSession = SESSION_VAULT_KEY in (await browser.storage.session.get(SESSION_VAULT_KEY));
   await browser.storage.session.remove(SESSION_VAULT_KEY);
   await browser.storage.session.remove(SESSION_TOUCH_KEY);
   await browser.storage.session.remove(POPUP_UI_KEY);
+  // Kept pending passwords expire autoLockMinutes from the end of the session
+  // (a pull with no session doesn't restart that clock).
+  if (hadSession) await stampKeptPending();
 }
 
 /**
@@ -144,6 +167,16 @@ export async function dropSession(): Promise<void> {
 }
 
 /**
+ * The Lock button. The session is dropped at once; then again once any save
+ * in flight (holding the vault write lock) has finished, so its last session
+ * write can't land after the Lock. Must not be called while holding the lock.
+ */
+export async function lockSession(): Promise<void> {
+  await dropSession();
+  await withVaultLock(dropSession);
+}
+
+/**
  * The stored session if it is live, else null. Drops (locks) an expired
  * session and one in an older shape: one that held the plaintext primary
  * password, or has no key/sid, so a password cached by an older version
@@ -152,7 +185,12 @@ export async function dropSession(): Promise<void> {
 async function readLiveSession(): Promise<CachedVault | null> {
   const result = await browser.storage.session.get(SESSION_VAULT_KEY);
   const cached = result[SESSION_VAULT_KEY] as (CachedVault & { primaryPassword?: unknown }) | undefined;
-  if (!cached) return null;
+  if (!cached) {
+    // Pending generated passwords kept after a pull or VAULT_BYTES_SET ended
+    // the session would otherwise never expire: age them out here.
+    await purgeStalePending();
+    return null;
+  }
   const legacy =
     "primaryPassword" in cached ||
     typeof cached.key !== "string" ||
@@ -171,7 +209,7 @@ async function readLiveSession(): Promise<CachedVault | null> {
 export async function readSession(): Promise<Session | null> {
   const cached = await readLiveSession();
   if (!cached) return null;
-  return { vault: cached.vault, key: { key: base64ToBytes(cached.key), salt: base64ToBytes(cached.salt) } };
+  return { vault: cached.vault, key: { key: base64ToBytes(cached.key), salt: base64ToBytes(cached.salt) }, sid: cached.sid };
 }
 
 /**
@@ -181,7 +219,7 @@ export async function readSession(): Promise<Session | null> {
  */
 export async function unlockVault(bytes: Uint8Array, primaryPassword: string): Promise<Vault> {
   const { vault, key } = await unlockStore(bytes, primaryPassword);
-  await saveCachedVault(vault, key);
+  await startSession(vault, key);
   return vault;
 }
 
@@ -226,12 +264,16 @@ export async function withVaultLock<T>(fn: () => Promise<T>): Promise<T> {
 
 // ---------- persist / push / pull ----------
 
-/** Encrypt under the session key (same salt, fresh nonce, no KDF) and store locally. */
-export async function persistVault(vault: Vault, key: VaultKey): Promise<Result> {
+/**
+ * Encrypt under the session key (same salt, fresh nonce, no KDF) and store
+ * locally. The session `sid` gets the new vault only if it is still live: a
+ * Lock during the save stays locked (the encrypted bytes are still saved).
+ */
+export async function persistVault(vault: Vault, key: VaultKey, sid: string): Promise<Result> {
   try {
     const bytes = await saveStoreWithKey(vault, key);
     await setVaultBytesB64(bytesToBase64(bytes), true);
-    await saveCachedVault(vault, key);
+    await saveCachedVault(sid, vault, key);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -309,19 +351,20 @@ export async function pullFromS3(keepSession = false): Promise<Result> {
  * but doesn't parse) keeps the session and is returned without `locked`.
  */
 export async function pullAndDecrypt(): Promise<
-  { ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string; locked?: true }
+  { ok: true; vault: Vault; key: VaultKey; sid: string } | { ok: false; error: string; locked?: true }
 > {
   const session = await readSession();
   if (!session) return { ok: false, error: "Vault is locked.", locked: true };
-  const { key } = session;
+  const { key, sid } = session;
   const pullRes = await pullFromS3(true);
   if (!pullRes.ok) return { ok: false, error: pullRes.error };
   const b64 = await getVaultBytesB64();
   if (!b64) return { ok: false, error: "No vault data after refresh." };
   try {
     const fresh = await loadStoreWithKey(base64ToBytes(b64), key);
-    await saveCachedVault(fresh, key);
-    return { ok: true, vault: fresh, key };
+    // A Lock (or any other end of the session) during the pull stays locked.
+    if (!(await saveCachedVault(sid, fresh, key))) return { ok: false, error: "Vault is locked.", locked: true };
+    return { ok: true, vault: fresh, key, sid };
   } catch (err) {
     // Only a key that can't open the pulled bytes ends the session; any other
     // error leaves it as it is, so the caller never shows Unlocked without one.
@@ -352,8 +395,10 @@ export async function pullAndDecrypt(): Promise<
 // A password the user accepted from the in-page generator but hasn't saved to
 // the vault yet (the sign-up form wasn't submitted, or submit detection missed
 // it). Keyed by origin, kept in in-memory session storage only (never
-// storage.local), and dropped by Lock and idle auto-lock (not when a pull or
-// new vault bytes end the session, so a failed save can be retried).
+// storage.local), and dropped by Lock and idle auto-lock. When a pull or new
+// vault bytes end the session they stay, so a failed save can be retried, but
+// only for autoLockMinutes after the session ended (keptSince): they are aged
+// out whenever they or the session are read with no session.
 
 export const PENDING_CREDENTIALS_KEY = "localpass:pending_credentials";
 
@@ -362,6 +407,8 @@ export interface PendingCredential {
   username: string;
   password: string;
   createdAt: number;
+  /** When the session ended while this record was kept (see endSession). */
+  keptSince?: number;
 }
 
 export type PendingCredentials = Record<string, PendingCredential>;
@@ -376,9 +423,46 @@ export type SaveCredentialResult =
   | { ok: true; key: string; synced: false; error: string }
   | { ok: false; error: string; locked?: true };
 
-export async function loadPendingCredentials(): Promise<PendingCredentials> {
+async function readPendingRaw(): Promise<PendingCredentials | undefined> {
   const result = await browser.storage.session.get(PENDING_CREDENTIALS_KEY);
-  return (result[PENDING_CREDENTIALS_KEY] as PendingCredentials | undefined) ?? {};
+  return result[PENDING_CREDENTIALS_KEY] as PendingCredentials | undefined;
+}
+
+export async function loadPendingCredentials(): Promise<PendingCredentials> {
+  // With no session this ages out stale records first (see readLiveSession);
+  // an expired session drops them all.
+  await readLiveSession();
+  return (await readPendingRaw()) ?? {};
+}
+
+/** Mark the records kept when a session ends, so they expire from then. */
+async function stampKeptPending(): Promise<void> {
+  const all = await readPendingRaw();
+  if (!all || Object.keys(all).length === 0) return;
+  const now = Date.now();
+  for (const p of Object.values(all)) p.keptSince = now;
+  await browser.storage.session.set({ [PENDING_CREDENTIALS_KEY]: all });
+}
+
+/**
+ * Drop pending records older than autoLockMinutes, counted from when they
+ * were accepted or, if later, when the session ended (keptSince). Only called
+ * with no session: while unlocked they live as long as the session.
+ */
+async function purgeStalePending(): Promise<void> {
+  const all = await readPendingRaw();
+  if (!all) return;
+  const maxAge = (await getSettings()).autoLockMinutes * 60_000;
+  const now = Date.now();
+  const kept: PendingCredentials = {};
+  for (const [origin, p] of Object.entries(all)) {
+    const since = Math.max(Number(p.createdAt) || 0, Number(p.keptSince) || 0);
+    if (now - since < maxAge) kept[origin] = p;
+  }
+  const n = Object.keys(kept).length;
+  if (n === Object.keys(all).length) return;
+  if (n === 0) await browser.storage.session.remove(PENDING_CREDENTIALS_KEY);
+  else await browser.storage.session.set({ [PENDING_CREDENTIALS_KEY]: kept });
 }
 
 export async function clearPendingCredentials(): Promise<void> {
