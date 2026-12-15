@@ -26,7 +26,7 @@ vi.mock("@localpass/core/dist/s3.js", () => ({
 
 import { deriveKey, encrypt } from "@localpass/core/dist/crypto.js";
 import { loadStore, saveStore } from "@localpass/core/dist/store.js";
-import { saltOf } from "@localpass/core/dist/vault-key.js";
+import { encryptWithKey, saltOf } from "@localpass/core/dist/vault-key.js";
 import { addEntry } from "@localpass/core/dist/vault.js";
 import type { Vault } from "@localpass/core";
 import {
@@ -43,7 +43,7 @@ import {
   type EditDraft,
 } from "../popup/lib";
 import { isUnlocked } from "../background/signup";
-import { saveFromSubmit, setPending } from "../background/signup";
+import { getPending, saveFromSubmit, savePending, setPending } from "../background/signup";
 import {
   CONFIG_KEY,
   PENDING_CREDENTIALS_KEY,
@@ -58,6 +58,7 @@ import {
   pullFromS3,
   pushToS3,
   readSession,
+  setVaultBytesB64,
   touchSession,
   unlockVault,
 } from "./vault-store";
@@ -205,8 +206,10 @@ describe("saves with a cached key", () => {
 describe("locking wipes the key", () => {
   it("Lock button", async () => {
     await unlockVault(await seed(), PW);
+    await setPending("https://example.com", "alice", "generated-pw");
     await clearCachedVault();
     expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
     expect(await readSession()).toBeNull();
     expect(await pullAndDecrypt()).toEqual({ ok: false, error: "Vault is locked.", locked: true });
   }, T);
@@ -241,12 +244,26 @@ describe("locking wipes the key", () => {
     expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
   }, T);
 
-  it("a pull wipes the session and the popup snapshot", async () => {
+  it("a pull wipes the session and the popup snapshot but keeps pending passwords", async () => {
     await unlockVault(await seed(), PW);
     await snapshot(draft());
+    await setPending("https://example.com", "alice", "generated-pw");
     expect(await pullFromS3()).toEqual({ ok: true });
     expect(session[SESSION_VAULT_KEY]).toBeUndefined();
     expect(session[POPUP_UI_KEY]).toBeUndefined();
+    expect(await getPending("https://example.com")).toMatchObject({ password: "generated-pw" });
+  }, T);
+
+  it("VAULT_BYTES_SET (options page) ends the session but keeps pending passwords", async () => {
+    await unlockVault(await seed(), PW);
+    const bytes = local[VAULT_KEY] as string;
+    await setPending("https://example.com", "alice", "generated-pw");
+    await snapshot(draft());
+    await setVaultBytesB64(bytes); // the background's VAULT_BYTES_SET handler, keepSession false
+    expect(session[SESSION_VAULT_KEY]).toBeUndefined();
+    expect(session[SESSION_TOUCH_KEY]).toBeUndefined();
+    expect(session[POPUP_UI_KEY]).toBeUndefined();
+    expect(await getPending("https://example.com")).toMatchObject({ password: "generated-pw" });
   }, T);
 });
 
@@ -354,9 +371,9 @@ describe("a save that finds the vault locked keeps the draft", () => {
     expect(await readSession()).toBeNull();
     expect(uploads).toHaveLength(0);
 
-    // Same cleanup as every lock: popup snapshot and pending passwords gone.
+    // The popup snapshot is gone; pending generated passwords stay for a retry.
     expect(await loadPopupUI()).toBeNull();
-    expect(session[PENDING_CREDENTIALS_KEY]).toBeUndefined();
+    expect(await getPending("https://example.com")).toMatchObject({ password: "generated-pw" });
     // Locked screen: the draft stays in component state; the snapshot effect
     // writes only the typed unlock password, never the draft.
     await savePopupUI(
@@ -411,5 +428,63 @@ describe("a save that finds the vault locked keeps the draft", () => {
 
     clockAt(t0 + 8 * 60_000); // past the original expiry, within the extended one
     expect(await saveDraftAfterRefresh(d)).toEqual({ ok: true });
+  }, T);
+});
+
+describe("a sign-up save that finds the key can't open the S3 vault", () => {
+  it("keeps the pending credential and succeeds after unlocking again (salt mismatch)", async () => {
+    await unlockVault(await seed(), PW);
+    const origin = "https://example.com";
+    await setPending(origin, "alice", "generated-pw");
+    remote = await saveStore(sampleVault(), PW); // re-salted elsewhere
+
+    const res = await saveFromSubmit(origin, "alice", "generated-pw");
+    expect(res.ok).toBe(false);
+    expect("error" in res && res.error).toMatch(/re-encrypted elsewhere/);
+    expect(await readSession()).toBeNull();
+    expect(await getPending(origin)).toMatchObject({ username: "alice", password: "generated-pw" });
+    expect(uploads).toHaveLength(0);
+
+    await unlockVault(base64ToBytes(local[VAULT_KEY] as string), PW);
+    expect(await savePending(origin)).toEqual({ ok: true, key: "example.com", synced: true });
+    expect((await loadStore(remote!, PW)).entries["example.com"].metadata.password).toBe("generated-pw");
+    expect(await getPending(origin)).toBeNull();
+  }, T);
+
+  it("keeps the pending credential on a key that no longer opens the vault (same salt)", async () => {
+    const bytes = await seed();
+    await unlockVault(bytes, PW);
+    const origin = "https://example.com";
+    await setPending(origin, "alice", "generated-pw");
+    // Same salt, different key: the GCM tag check fails (WRONG_PASSWORD).
+    const other = await deriveKey("another password", saltOf(bytes));
+    remote = await encryptWithKey(new TextEncoder().encode(JSON.stringify(sampleVault())), { key: other, salt: saltOf(bytes) });
+
+    const res = await saveFromSubmit(origin, "alice", "generated-pw");
+    expect("error" in res && res.error).toMatch(/no longer opens/);
+    expect(await readSession()).toBeNull();
+    expect(await getPending(origin)).toMatchObject({ password: "generated-pw" });
+  }, T);
+});
+
+describe("a pull that fails for another reason", () => {
+  it("a parse error neither drops the session nor leaves a draft snapshot without one", async () => {
+    await unlockVault(await seed(), PW);
+    const d = draft();
+    await snapshot(d);
+    await setPending("https://example.com", "alice", "generated-pw");
+    const { key } = (await readSession())!;
+    // Opens with the session key but isn't JSON.
+    remote = await encryptWithKey(new TextEncoder().encode("not json {"), key);
+
+    const res = await saveDraftAfterRefresh(d);
+    expect(res.ok).toBe(false);
+    expect(res).not.toHaveProperty("locked"); // the popup stays Unlocked…
+    expect(await readSession()).not.toBeNull(); // …and the session is still there
+    expect(session[PENDING_CREDENTIALS_KEY]).toBeDefined();
+    expect(uploads).toHaveLength(0);
+    // The snapshot is unchanged and lives beside its session (never alone).
+    expect((await loadPopupUI())?.editDraft).toEqual(d);
+    expect(session[SESSION_VAULT_KEY]).toBeDefined();
   }, T);
 });

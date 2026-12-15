@@ -10,6 +10,7 @@
 
 import type { Config, Vault } from "@localpass/core";
 import { s3Download, s3Upload } from "@localpass/core/dist/s3.js";
+import { DecryptError } from "@localpass/core/dist/crypto.js";
 import { loadStoreWithKey, saveStoreWithKey, unlockStore } from "@localpass/core/dist/store.js";
 import { SaltMismatchError, type VaultKey } from "@localpass/core/dist/vault-key.js";
 
@@ -98,7 +99,8 @@ export async function setVaultBytesB64(b64: string, keepSession = false): Promis
   if (!keepSession) {
     // New bytes may have been encrypted with a different password, so the
     // previously cached unlocked vault is no longer valid. Force re-unlock.
-    await dropSession();
+    // Pending generated passwords stay: they aren't tied to the old bytes.
+    await endSession();
   }
 }
 
@@ -120,15 +122,24 @@ function randomId(): string {
 }
 
 /**
- * Lock: remove the session and everything that must not outlive it (sliding-
- * expiry record, the popup's UI snapshot, unsaved generated passwords). Every
- * lock path goes through here: Lock, idle auto-lock, a dropped older-shape
- * session, a pull, and a key that no longer opens the pulled vault.
+ * End the session: remove it, its sliding-expiry record and the popup's UI
+ * snapshot. Pending generated passwords are kept, so a sign-up save that
+ * found the session gone can be retried after unlocking. Used when new vault
+ * bytes arrive (a pull, VAULT_BYTES_SET) and when the session key no longer
+ * opens the pulled vault.
  */
-export async function dropSession(): Promise<void> {
+async function endSession(): Promise<void> {
   await browser.storage.session.remove(SESSION_VAULT_KEY);
   await browser.storage.session.remove(SESSION_TOUCH_KEY);
   await browser.storage.session.remove(POPUP_UI_KEY);
+}
+
+/**
+ * Lock: end the session and also drop unsaved generated passwords. Used by
+ * the Lock button, idle auto-lock and a dropped older-shape session.
+ */
+export async function dropSession(): Promise<void> {
+  await endSession();
   await clearPendingCredentials();
 }
 
@@ -254,9 +265,9 @@ export async function pushToS3(): Promise<Result> {
 }
 
 /**
- * Download the vault from S3 into storage.local. This drops the session
- * (dropSession) unless `keepSession`: only pullAndDecrypt keeps it, because it
- * replaces it right away or drops it itself.
+ * Download the vault from S3 into storage.local. This ends the session
+ * (endSession; pending generated passwords stay) unless `keepSession`: only
+ * pullAndDecrypt keeps it, because it replaces it right away or ends it itself.
  */
 export async function pullFromS3(keepSession = false): Promise<Result> {
   const cfg = await loadConfig();
@@ -285,7 +296,8 @@ export async function pullFromS3(keepSession = false): Promise<Result> {
  * as the first step of a save. Returns the key to persist with.
  *
  * A successful pull replaces the session's vault in place; when the key
- * can't open the pulled blob the session is dropped (dropSession). If the remote blob has another salt
+ * can't open the pulled blob the session ends (endSession: pending generated
+ * passwords stay for a retry). If the remote blob has another salt
  * (a password change, or a save by an older LocalPass, which re-salts every
  * time) the key can't open it: the vault stays locked and the user unlocks
  * again with the password, which derives the key for the new salt.
@@ -293,7 +305,8 @@ export async function pullFromS3(keepSession = false): Promise<Result> {
  * `locked: true` marks every failure that leaves no session (expired, locked,
  * or a key that no longer opens the S3 vault): the caller should show the
  * Locked screen, and the popup keeps its draft so the save can be retried
- * after unlocking (in memory only).
+ * after unlocking (in memory only). Any other error (e.g. a blob that decrypts
+ * but doesn't parse) keeps the session and is returned without `locked`.
  */
 export async function pullAndDecrypt(): Promise<
   { ok: true; vault: Vault; key: VaultKey } | { ok: false; error: string; locked?: true }
@@ -310,10 +323,10 @@ export async function pullAndDecrypt(): Promise<
     await saveCachedVault(fresh, key);
     return { ok: true, vault: fresh, key };
   } catch (err) {
-    // The pulled bytes are in storage.local, so the session's vault is stale
-    // and its key may not open them: lock, with the same cleanup as any lock.
-    await dropSession();
+    // Only a key that can't open the pulled bytes ends the session; any other
+    // error leaves it as it is, so the caller never shows Unlocked without one.
     if (err instanceof SaltMismatchError) {
+      await endSession();
       return {
         ok: false,
         locked: true,
@@ -322,7 +335,8 @@ export async function pullAndDecrypt(): Promise<
       };
     }
     const msg = (err as Error).message;
-    if (/wrong primary password|WRONG_PASSWORD/i.test(msg)) {
+    if ((err instanceof DecryptError && err.code === "WRONG_PASSWORD") || /wrong primary password|WRONG_PASSWORD/i.test(msg)) {
+      await endSession();
       return {
         ok: false,
         locked: true,
@@ -338,7 +352,8 @@ export async function pullAndDecrypt(): Promise<
 // A password the user accepted from the in-page generator but hasn't saved to
 // the vault yet (the sign-up form wasn't submitted, or submit detection missed
 // it). Keyed by origin, kept in in-memory session storage only (never
-// storage.local), and dropped whenever the vault locks.
+// storage.local), and dropped by Lock and idle auto-lock (not when a pull or
+// new vault bytes end the session, so a failed save can be retried).
 
 export const PENDING_CREDENTIALS_KEY = "localpass:pending_credentials";
 
